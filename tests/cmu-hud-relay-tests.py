@@ -20,13 +20,18 @@ class CMUHudRelaySourceTests(unittest.TestCase):
     def test_header_declares_all_public_functions(self):
         for func in ["GVMCMURelayStart", "GVMCMURelayStop",
                       "GVMCMURelaySetLimit", "GVMCMURelaySetUpcomingSpeed",
+                      "GVMCMURelaySetResidentialAlert",
                       "GVMCMURelaySetNav",
                       "GVMCMURelayLastDatagram"]:
             self.assertIn(func, self.header, f"{func} missing from header")
+        for sym in ["GVMResidentialAlertState", "GVMResidentialAlertNone",
+                    "GVMResidentialAlertEnter", "GVMResidentialAlertExit"]:
+            self.assertIn(sym, self.header, f"{sym} missing from header")
 
     def test_impl_defines_all_public_functions(self):
         for func in ["GVMCMURelayStart", "GVMCMURelayStop",
                       "GVMCMURelaySetLimit", "GVMCMURelaySetUpcomingSpeed",
+                      "GVMCMURelaySetResidentialAlert",
                       "GVMCMURelaySetNav",
                       "GVMCMURelayLastDatagram"]:
             self.assertIn(f"void {func}(" if func != "GVMCMURelayLastDatagram"
@@ -66,6 +71,25 @@ class CMUHudRelaySourceTests(unittest.TestCase):
         self.assertIn('com.chou.gmaphud.cmu.ahead-speed', self.impl)
         self.assertIn('GVMGoogleProcessAlive', self.impl)
         self.assertIn('GVMSharedAheadState', self.impl)
+
+    def test_residential_zone_alert_uses_separate_notify_and_2byte_safe_vietnamese(self):
+        self.assertIn('com.chou.gmaphud.cmu.residential-alert', self.impl)
+        self.assertIn('GVMPublishResidentialState', self.impl)
+        self.assertIn('GVMReadSharedResidentialState', self.impl)
+        self.assertIn('GVMRefreshSharedResidentialState', self.impl)
+        self.assertIn('ResidentialActive', self.impl)
+        self.assertIn('Vào KDC', self.impl)
+        self.assertIn('Ra KDC', self.impl)
+        self.assertIn('Vào khu dân cư', self.impl)
+        self.assertIn('Ra khu dân cư', self.impl)
+        # All residential HUD banners must be 1- or 2-byte UTF-8 only (Mazda HUD font safe)
+        for label in ['Vào KDC', 'Ra KDC', 'Vào khu dân cư', 'Ra khu dân cư']:
+            for ch in label:
+                self.assertLessEqual(len(ch.encode('utf-8')), 2, f"{ch!r} in {label!r} exceeds 2 UTF-8 bytes")
+        # Ahead speed reduction takes priority over residential alert in SendEffectiveNav
+        eff_idx = self.impl.index('static void SendEffectiveNav(void)')
+        eff_body = self.impl[eff_idx:eff_idx + 1800]
+        self.assertLess(eff_body.index('if (aheadActive)'), eff_body.index('else if (resActive)'))
 
     def test_nav_relay_keeps_renderable_utf8(self):
         send_nav_idx = self.impl.index('static void SendNav')

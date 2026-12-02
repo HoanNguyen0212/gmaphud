@@ -33,7 +33,17 @@ static NSTimeInterval g_vmNavLastReceived = 0;
 #ifndef GVM_AHEAD_WARNING_DISTANCE_METERS
 #define GVM_AHEAD_WARNING_DISTANCE_METERS 500
 #endif
+static const NSTimeInterval kResidentialAlertMaxAge = 10.0;
+static const NSTimeInterval kResidentialTransitionHoldSeconds = 8.0;
+static const NSTimeInterval kResidentialExitMinDwellSeconds = 2.0;
+static BOOL sInResidentialZone = NO;
+static BOOL sHadStickyResidentialExit = NO;
+static NSTimeInterval sEnteredResidentialAt = 0;
+static GVMResidentialAlertState sResidentialTransitionState = GVMResidentialAlertNone;
+static NSTimeInterval sResidentialTransitionUntil = 0;
 static void GVMRelayUpcomingSpeedWarning(NSNumber *currentLimit, NSTimeInterval now);
+static void GVMRelayResidentialAlert(NSTimeInterval now);
+static void GVMResetResidentialTracking(void);
 static void GVMHandleVietMapManeuver(id args, NSTimeInterval received);
 static void GVMHandleVietMapProgress(id args, NSTimeInterval received);
 static void GVMHandleVietMapNavEnd(void);
@@ -100,6 +110,91 @@ static void GVMRelayUpcomingSpeedWarning(NSNumber *currentLimitNumber, NSTimeInt
     }
 }
 
+#ifdef VM_GOOGLE_MAPS_RELAY
+static void GVMResetResidentialTracking(void) {
+    sInResidentialZone = NO;
+    sHadStickyResidentialExit = NO;
+    sEnteredResidentialAt = 0;
+    sResidentialTransitionState = GVMResidentialAlertNone;
+    sResidentialTransitionUntil = 0;
+    GVMCMURelaySetResidentialAlert(GVMResidentialAlertNone, 0);
+}
+
+static void GVMRelayResidentialAlert(NSTimeInterval now) {
+    GVMResidentialAlertState upcomingState = GVMResidentialAlertNone;
+    NSUInteger upcomingDistance = NSUIntegerMax;
+    if (upcomingAlerts.count > 0 && upcomingReceived > 0 &&
+        now >= upcomingReceived && (now - upcomingReceived) <= kResidentialAlertMaxAge) {
+        for (NSDictionary *raw in upcomingAlerts) {
+            NSDictionary *alert = GVMVietMapOutputAlert(raw, upcomingReceived);
+            NSUInteger alertType = [alert[@"type"] unsignedIntegerValue];
+            GVMResidentialAlertState candidateState = GVMResidentialAlertNone;
+            if (alertType == GVMRoadAlertResidentialStart) {
+                candidateState = GVMResidentialAlertEnter;
+            } else if (alertType == GVMRoadAlertResidentialEnd) {
+                candidateState = GVMResidentialAlertExit;
+            } else {
+                continue;
+            }
+            NSNumber *distance = alert[@"distance"];
+            if (![distance isKindOfClass:NSNumber.class]) continue;
+            NSUInteger candidateDistance = distance.unsignedIntegerValue;
+            if (candidateDistance > GVM_AHEAD_WARNING_DISTANCE_METERS) continue;
+            if (upcomingState == GVMResidentialAlertNone || candidateDistance < upcomingDistance) {
+                upcomingState = candidateState;
+                upcomingDistance = candidateDistance;
+            }
+        }
+    }
+
+    if (stickyReceived > 0 && now >= stickyReceived && (now - stickyReceived) <= kResidentialAlertMaxAge) {
+        BOOL hasStickyEnter = NO;
+        BOOL hasStickyExit = NO;
+        for (NSDictionary *raw in stickyAlerts) {
+            NSDictionary *alert = GVMVietMapOutputAlert(raw, stickyReceived);
+            NSUInteger alertType = [alert[@"type"] unsignedIntegerValue];
+            if (alertType == GVMRoadAlertResidentialStart) hasStickyEnter = YES;
+            else if (alertType == GVMRoadAlertResidentialEnd) hasStickyExit = YES;
+        }
+        if (hasStickyEnter && !sInResidentialZone) {
+            sInResidentialZone = YES;
+            sEnteredResidentialAt = now;
+            sResidentialTransitionState = GVMResidentialAlertEnter;
+            sResidentialTransitionUntil = now + kResidentialTransitionHoldSeconds;
+        } else if (!hasStickyEnter && sInResidentialZone) {
+            sInResidentialZone = NO;
+            if (sEnteredResidentialAt > 0 && (now - sEnteredResidentialAt) >= kResidentialExitMinDwellSeconds) {
+                sResidentialTransitionState = GVMResidentialAlertExit;
+                sResidentialTransitionUntil = now + kResidentialTransitionHoldSeconds;
+            }
+            sEnteredResidentialAt = 0;
+        }
+        if (hasStickyExit && !sHadStickyResidentialExit) {
+            sHadStickyResidentialExit = YES;
+            sInResidentialZone = NO;
+            sEnteredResidentialAt = 0;
+            sResidentialTransitionState = GVMResidentialAlertExit;
+            sResidentialTransitionUntil = now + kResidentialTransitionHoldSeconds;
+        } else if (!hasStickyExit) {
+            sHadStickyResidentialExit = NO;
+        }
+    }
+
+    if (sResidentialTransitionState != GVMResidentialAlertNone && now > sResidentialTransitionUntil) {
+        sResidentialTransitionState = GVMResidentialAlertNone;
+        sResidentialTransitionUntil = 0;
+    }
+
+    if (upcomingState != GVMResidentialAlertNone) {
+        GVMCMURelaySetResidentialAlert(upcomingState, upcomingDistance);
+    } else if (sResidentialTransitionState != GVMResidentialAlertNone && now <= sResidentialTransitionUntil) {
+        GVMCMURelaySetResidentialAlert(sResidentialTransitionState, 0);
+    } else {
+        GVMCMURelaySetResidentialAlert(GVMResidentialAlertNone, 0);
+    }
+}
+#endif
+
 static void Publish(void) {
 #ifdef VM_GOOGLE_MAPS_RELAY
     if (!g_liveTPMS.hasData) GVMScanUserDefaultsForTPMS();
@@ -115,9 +210,11 @@ static void Publish(void) {
     }
     if (GVMSelectedSourceID()!=GVMSourceVietMap) {
         GVMCMURelaySetUpcomingSpeed(0, 0);
+        GVMResetResidentialTracking();
         return;
     }
     GVMRelayUpcomingSpeedWarning(hudLimit, now);
+    GVMRelayResidentialAlert(now);
     NSDictionary *lanes=GVMVietMapLaneSample(laneCodes,now);
     if (lanes) samples[@"lanes"]=lanes;
     NSMutableArray *entries=[NSMutableArray new];
@@ -1093,6 +1190,7 @@ static void ImageLoaded(const struct mach_header *header, intptr_t slide) {
                 object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
 #ifdef VM_GOOGLE_MAPS_RELAY
                     upcomingAlerts=@[]; stickyAlerts=@[]; laneCodes=nil; forceOutput=YES;
+                    GVMResetResidentialTracking();
                     GVMHandleVietMapNavEnd();
 #endif
                     source = [VMNavSource new]; Publish();

@@ -69,16 +69,20 @@ static NSTimeInterval sLastNavSend;
 
 static NSUInteger sAheadLimit;
 static NSUInteger sAheadDist;
+static GVMResidentialAlertState sResidentialState;
+static NSUInteger sResidentialDist;
 
 // The source and Google Maps tweaks are injected into different processes.
 // Darwin notify state is the small, process-safe bridge: VietMap publishes the
-// upcoming sign, while Google Maps remains the sole normal UDP HUD writer.
+// upcoming signs, while Google Maps remains the sole normal UDP HUD writer.
 static const char *kGoogleNavNotify = "com.chou.gmaphud.cmu.google-nav";
 static const char *kGoogleHeartbeatNotify = "com.chou.gmaphud.cmu.google-heartbeat";
 static const char *kAheadSpeedNotify = "com.chou.gmaphud.cmu.ahead-speed";
+static const char *kResidentialAlertNotify = "com.chou.gmaphud.cmu.residential-alert";
 static int sGoogleNavToken = -1;
 static int sGoogleHeartbeatToken = -1;
 static int sAheadSpeedToken = -1;
+static int sResidentialAlertToken = -1;
 static const NSTimeInterval kSharedStateTTL = 10.0;
 
 typedef struct {
@@ -87,6 +91,12 @@ typedef struct {
     NSTimeInterval updatedAt;
 } GVMSharedAheadState;
 
+typedef struct {
+    GVMResidentialAlertState state;
+    NSUInteger distance;
+    NSTimeInterval updatedAt;
+} GVMSharedResidentialState;
+
 static void GVMEnsureNotifyTokens(void) __attribute__((unused));
 static void GVMPublishGoogleHeartbeat(BOOL active) __attribute__((unused));
 static void GVMPublishGoogleNavigation(BOOL active) __attribute__((unused));
@@ -94,6 +104,10 @@ static BOOL GVMGoogleProcessAlive(void) __attribute__((unused));
 static void GVMPublishAheadState(NSUInteger limit, NSUInteger distance) __attribute__((unused));
 static GVMSharedAheadState GVMReadSharedAheadState(void) __attribute__((unused));
 static BOOL GVMRefreshSharedAheadState(void) __attribute__((unused));
+static void GVMPublishResidentialState(GVMResidentialAlertState state, NSUInteger distance) __attribute__((unused));
+static GVMSharedResidentialState GVMReadSharedResidentialState(void) __attribute__((unused));
+static BOOL GVMRefreshSharedResidentialState(void) __attribute__((unused));
+static BOOL ResidentialActive(void) __attribute__((unused));
 
 static NSString *sLastDatagram;   // Test-only capture
 
@@ -122,6 +136,7 @@ static void GVMEnsureNotifyTokens(void) {
     if (sGoogleNavToken < 0) notify_register_check(kGoogleNavNotify, &sGoogleNavToken);
     if (sGoogleHeartbeatToken < 0) notify_register_check(kGoogleHeartbeatNotify, &sGoogleHeartbeatToken);
     if (sAheadSpeedToken < 0) notify_register_check(kAheadSpeedNotify, &sAheadSpeedToken);
+    if (sResidentialAlertToken < 0) notify_register_check(kResidentialAlertNotify, &sResidentialAlertToken);
 }
 
 static void GVMPublishGoogleHeartbeat(BOOL active) {
@@ -183,6 +198,43 @@ static GVMSharedAheadState GVMReadSharedAheadState(void) {
     if (age < 0 || age > kSharedStateTTL || result.limit > 140 || result.distance > GVM_AHEAD_WARNING_DISTANCE_METERS) {
         result.limit = 0;
         result.distance = 0;
+    }
+    return result;
+}
+
+static void GVMPublishResidentialState(GVMResidentialAlertState state, NSUInteger distance) {
+    GVMEnsureNotifyTokens();
+    if (sResidentialAlertToken < 0) return;
+    if (state != GVMResidentialAlertEnter && state != GVMResidentialAlertExit) {
+        notify_set_state(sResidentialAlertToken, 0);
+        notify_post(kResidentialAlertNotify);
+        return;
+    }
+    uint64_t now = GVMNowMilliseconds() & 0xFFFFFFFFFFULL;
+    uint64_t packed = (now << 24) | ((uint64_t)((NSUInteger)state & 0xFF) << 16) | (uint64_t)(distance & 0xFFFF);
+    notify_set_state(sResidentialAlertToken, packed);
+    notify_post(kResidentialAlertNotify);
+}
+
+static GVMSharedResidentialState GVMReadSharedResidentialState(void) {
+    GVMSharedResidentialState result = {GVMResidentialAlertNone, 0, 0};
+    GVMEnsureNotifyTokens();
+    uint64_t packed = 0;
+    if (sResidentialAlertToken < 0 ||
+        notify_get_state(sResidentialAlertToken, &packed) != NOTIFY_STATUS_OK ||
+        packed == 0) return result;
+    uint64_t stamp = (packed >> 24) & 0xFFFFFFFFFFULL;
+    NSUInteger rawState = (NSUInteger)((packed >> 16) & 0xFF);
+    result.distance = (NSUInteger)(packed & 0xFFFF);
+    result.updatedAt = (NSTimeInterval)stamp / 1000.0;
+    NSTimeInterval age = MonotonicNow() - result.updatedAt;
+    if (age < 0 || age > kSharedStateTTL ||
+        (rawState != GVMResidentialAlertEnter && rawState != GVMResidentialAlertExit) ||
+        result.distance > GVM_AHEAD_WARNING_DISTANCE_METERS) {
+        result.state = GVMResidentialAlertNone;
+        result.distance = 0;
+    } else {
+        result.state = (GVMResidentialAlertState)rawState;
     }
     return result;
 }
@@ -695,27 +747,63 @@ static BOOL GVMRefreshSharedAheadState(void) {
 #endif
 }
 
-// Merge the optional VietMap warning with the actual Google maneuver. When
-// Google is not navigating, use a flag + the requested Vietnamese warning text;
-// when Google is navigating, keep its icon/distance and decorate only the road
-// strip so the turn instruction remains authoritative.
+static BOOL GVMRefreshSharedResidentialState(void) {
+#ifdef GVM_RELAY_GOOGLE_PROCESS
+    GVMSharedResidentialState shared = GVMReadSharedResidentialState();
+    BOOL changed = (sResidentialState != shared.state || sResidentialDist != shared.distance);
+    sResidentialState = shared.state;
+    sResidentialDist = shared.distance;
+    return changed;
+#else
+    return NO;
+#endif
+}
+
+static BOOL ResidentialActive(void) {
+    GVMRefreshSharedResidentialState();
+    return (sResidentialState == GVMResidentialAlertEnter ||
+            sResidentialState == GVMResidentialAlertExit) &&
+           sResidentialDist <= GVM_AHEAD_WARNING_DISTANCE_METERS;
+}
+
+// Merge the optional VietMap warnings with the actual Google maneuver. When
+// Google is not navigating, use a flag + compact 2-byte-UTF-8-safe Vietnamese
+// text; when Google is navigating, keep its icon/distance and decorate only the
+// road strip (speed-drop warnings take priority over residential zone banners).
 static void SendEffectiveNav(void) {
     // Google Maps owns the maneuver channel. VietMap may publish the compact
     // warning only while Google is idle; it never forwards its own arrow.
 #if defined(GVM_RELAY_VIETMAP_SOURCE)
     if (GVMGoogleProcessAlive()) return;
 #endif
+    BOOL aheadActive = AheadActive();
+    BOOL resActive = ResidentialActive();
     if (sNavIcon > 0) {
         NSString *road = sNavRoad ?: @"";
-        if (AheadActive()) {
-            road = [NSString stringWithFormat:@"[%lu/%lum] %@",
-                    (unsigned long)sAheadLimit, (unsigned long)sAheadDist, road];
+        if (aheadActive) {
+            road = road.length > 0
+                ? [NSString stringWithFormat:@"[%lu/%lum] %@",
+                   (unsigned long)sAheadLimit, (unsigned long)sAheadDist, road]
+                : [NSString stringWithFormat:@"[%lu/%lum]",
+                   (unsigned long)sAheadLimit, (unsigned long)sAheadDist];
+        } else if (resActive) {
+            NSString *tag = (sResidentialState == GVMResidentialAlertEnter) ? @"Vào KDC" : @"Ra KDC";
+            NSString *prefix = (sResidentialDist > 0)
+                ? [NSString stringWithFormat:@"[%@/%lum]", tag, (unsigned long)sResidentialDist]
+                : [NSString stringWithFormat:@"[%@]", tag];
+            road = road.length > 0
+                ? [NSString stringWithFormat:@"%@ %@", prefix, road]
+                : prefix;
         }
         SendNav(sNavIcon, sNavDist, road);
-    } else if (AheadActive()) {
+    } else if (aheadActive) {
         NSString *warning = [NSString stringWithFormat:@"Max %lu km/h",
                              (unsigned long)sAheadLimit];
         SendNav(kAheadWarningIcon, sAheadDist, warning);
+    } else if (resActive) {
+        NSString *label = (sResidentialState == GVMResidentialAlertEnter)
+            ? @"Vào khu dân cư" : @"Ra khu dân cư";
+        SendNav(kAheadWarningIcon, sResidentialDist, label);
     } else {
         SendNav(0, 0, @"");
     }
@@ -724,10 +812,13 @@ static void SendEffectiveNav(void) {
 static void HeartbeatTick(void) __attribute__((unused));
 static void HeartbeatTick(void) {
     BOOL sharedAheadChanged = NO;
+    BOOL sharedResidentialChanged = NO;
 #if defined(GVM_RELAY_GOOGLE_PROCESS)
     GVMPublishGoogleHeartbeat(YES);
     sharedAheadChanged = GVMRefreshSharedAheadState();
+    sharedResidentialChanged = GVMRefreshSharedResidentialState();
 #endif
+    BOOL sharedWarningChanged = sharedAheadChanged || sharedResidentialChanged;
     if (!sRelayStarted) return;
     NSTimeInterval now = MonotonicNow();
     if (sLastSyncSend == 0 || now - sLastSyncSend >= 60.0) {
@@ -739,7 +830,7 @@ static void HeartbeatTick(void) {
         sCurrentLimit = 0;
         sLimitZeroSince = 0;
         SendLimit(0);
-        if (sNavIcon > 0 || sAheadLimit > 0 || AheadActive()) {
+        if (sNavIcon > 0 || sAheadLimit > 0 || AheadActive() || ResidentialActive()) {
             SendEffectiveNav();
         }
     } else if (sCurrentLimit > 0) {
@@ -748,9 +839,9 @@ static void HeartbeatTick(void) {
             SendLimit(sCurrentLimit);
         }
     }
-    // Heartbeat: resend the active Google maneuver or the 500 m warning.
-    if (sharedAheadChanged || sNavIcon > 0 || AheadActive()) {
-        if (sharedAheadChanged || now - sLastNavSend >= kHeartbeatInterval) {
+    // Heartbeat: resend the active Google maneuver or the 500 m warnings.
+    if (sharedWarningChanged || sNavIcon > 0 || AheadActive() || ResidentialActive()) {
+        if (sharedWarningChanged || now - sLastNavSend >= kHeartbeatInterval) {
             SendEffectiveNav();
         }
     }
@@ -766,7 +857,10 @@ void GVMCMURelayStart(void) {
         GVMEnsureNotifyTokens();
         sAheadLimit = 0;
         sAheadDist = 0;
+        sResidentialState = GVMResidentialAlertNone;
+        sResidentialDist = 0;
         GVMPublishAheadState(0, 0);
+        GVMPublishResidentialState(GVMResidentialAlertNone, 0);
     }
     return;
 #else
@@ -798,8 +892,11 @@ void GVMCMURelayStart(void) {
         sNavRoad = nil;
         sAheadLimit = 0;
         sAheadDist = 0;
+        sResidentialState = GVMResidentialAlertNone;
+        sResidentialDist = 0;
 #if defined(GVM_RELAY_GOOGLE_PROCESS)
         GVMRefreshSharedAheadState();
+        GVMRefreshSharedResidentialState();
         GVMPublishGoogleHeartbeat(YES);
         GVMPublishGoogleNavigation(NO);
 #endif
@@ -850,7 +947,7 @@ void GVMCMURelaySetLimit(NSUInteger limitKmh) {
         }
         // A changed current limit can make the upcoming reduction eligible or
         // ineligible; repaint the road strip/warning without touching the turn.
-        if (changed && (sNavIcon > 0 || sAheadLimit > 0 || AheadActive())) {
+        if (changed && (sNavIcon > 0 || sAheadLimit > 0 || AheadActive() || ResidentialActive())) {
             SendEffectiveNav();
         }
     });
@@ -882,7 +979,39 @@ void GVMCMURelaySetUpcomingSpeed(NSUInteger limitKmh, NSUInteger distanceMeters)
         sAheadDist = distanceMeters;
         GVMRefreshSharedAheadState();
         if (!changed) return;
-        if (sNavIcon > 0 || hadAhead || AheadActive()) {
+        if (sNavIcon > 0 || hadAhead || AheadActive() || ResidentialActive()) {
+            SendEffectiveNav();
+        }
+    });
+#endif
+}
+
+void GVMCMURelaySetResidentialAlert(GVMResidentialAlertState state, NSUInteger distanceMeters) {
+    dispatch_queue_t queue = GVMRelayQueue();
+    if ((state != GVMResidentialAlertEnter && state != GVMResidentialAlertExit) ||
+        distanceMeters > GVM_AHEAD_WARNING_DISTANCE_METERS) {
+        state = GVMResidentialAlertNone;
+        distanceMeters = 0;
+    }
+#if defined(GVM_RELAY_VIETMAP_SOURCE)
+    (void)queue;
+    @synchronized(sLock) {
+        sResidentialState = state;
+        sResidentialDist = distanceMeters;
+        GVMPublishResidentialState(state, distanceMeters);
+    }
+    // The source process publishes shared state only. Google Maps is the
+    // single writer of LIMIT/NAV datagrams to the CMU.
+    return;
+#else
+    dispatch_async(queue, ^{
+        BOOL changed = (sResidentialState != state) || (sResidentialDist != distanceMeters);
+        BOOL hadResidential = (sResidentialState != GVMResidentialAlertNone);
+        sResidentialState = state;
+        sResidentialDist = distanceMeters;
+        GVMRefreshSharedResidentialState();
+        if (!changed) return;
+        if (sNavIcon > 0 || hadResidential || AheadActive() || ResidentialActive()) {
             SendEffectiveNav();
         }
     });
@@ -936,8 +1065,11 @@ void GVMCMURelayStop(void) {
     (void)queue;
     @synchronized(sLock) {
         GVMPublishAheadState(0, 0);
+        GVMPublishResidentialState(GVMResidentialAlertNone, 0);
         sAheadLimit = 0;
         sAheadDist = 0;
+        sResidentialState = GVMResidentialAlertNone;
+        sResidentialDist = 0;
     }
     return;
 #else
@@ -950,12 +1082,14 @@ void GVMCMURelayStop(void) {
         }
         sRelayStarted = NO;
         if (sSock >= 0 || sSockUSB >= 0 || sSock6 >= 0) {
-            // Send final "LIMIT 0" and clear both navigation and ahead warning.
+            // Send final "LIMIT 0" and clear navigation, ahead-speed, and residential warnings.
             SendLimit(0);
             sCurrentLimit = 0;
             sLimitZeroSince = 0;
             sAheadLimit = 0;
             sAheadDist = 0;
+            sResidentialState = GVMResidentialAlertNone;
+            sResidentialDist = 0;
             SendNav(0, 0, @"");
             if (sSock >= 0) {
                 close(sSock);

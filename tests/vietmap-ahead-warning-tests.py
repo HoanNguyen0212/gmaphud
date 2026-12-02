@@ -33,6 +33,18 @@ class VietMapAheadWarningTests(unittest.TestCase):
         self.assertNotIn("GVMCMURelaySetNav(", self.source)
         self.assertIn("Google Maps is the single CMU maneuver owner", self.source)
 
+    def test_residential_zone_alerts_publish_enter_exit_without_touching_speed_channel(self):
+        self.assertIn("GVMRelayResidentialAlert", self.source)
+        self.assertIn("GVMResetResidentialTracking", self.source)
+        self.assertIn("GVMRoadAlertResidentialStart", self.source)
+        self.assertIn("GVMRoadAlertResidentialEnd", self.source)
+        self.assertIn("GVMCMURelaySetResidentialAlert", self.source)
+        self.assertIn("GVMResidentialAlertEnter", self.source)
+        self.assertIn("GVMResidentialAlertExit", self.source)
+        self.assertIn("GVMResidentialAlertNone", self.source)
+        self.assertIn("kResidentialTransitionHoldSeconds", self.source)
+        self.assertIn("kResidentialExitMinDwellSeconds", self.source)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,9 +17,20 @@ void GVMCMURelayStart(void);
 // Call on every speed-limit update from any source (value 0 means cleared).
 void GVMCMURelaySetLimit(NSUInteger limitKmh);
 
+typedef NS_ENUM(NSUInteger, GVMResidentialAlertState) {
+    GVMResidentialAlertNone  = 0,
+    GVMResidentialAlertEnter = 1,
+    GVMResidentialAlertExit  = 2,
+};
+
 // Call on every upcoming lower speed-limit warning. `distanceMeters` is the
 // distance to the next sign; both values 0 clear the warning.
 void GVMCMURelaySetUpcomingSpeed(NSUInteger limitKmh, NSUInteger distanceMeters);
+
+// Call on upcoming or crossing residential area alerts (enter/exit).
+// Pass GVMResidentialAlertNone to clear. `distanceMeters == 0` is valid for
+// crossing/transition confirmation banners.
+void GVMCMURelaySetResidentialAlert(GVMResidentialAlertState state, NSUInteger distanceMeters);
 
 // Call on navigation maneuver updates. Pass 0 for iconID / distanceM to clear.
 void GVMCMURelaySetNav(NSUInteger iconID, NSUInteger distanceMeters, NSString *roadName);
