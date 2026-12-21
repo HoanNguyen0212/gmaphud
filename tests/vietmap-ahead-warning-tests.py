@@ -23,7 +23,14 @@ class VietMapAheadWarningTests(unittest.TestCase):
     def test_only_a_lower_upcoming_limit_is_published(self):
         self.assertIn("nextLimit < currentLimit", self.source)
         self.assertIn("candidateDistance > GVM_AHEAD_WARNING_DISTANCE_METERS", self.source)
-        self.assertIn("Max %lu km/h", self.relay_m)
+        self.assertIn("HUDPlan(&sPolicy",self.relay_m)
+        self.assertIn("Max %u km/h",(ROOT / "common/cmu-hud-scheduler.h").read_text())
+
+    def test_alert_republication_preserves_source_time(self):
+        self.assertIn("GVMCMURelaySetUpcomingSpeedAt(nextLimit, nextDistance, upcomingReceived)",self.source)
+        self.assertIn("GVMCMURelaySetResidentialAlertAt(upcomingState, upcomingDistance, upcomingReceived)",self.source)
+        self.assertIn("HUDObservationStamp(receivedAt, MonotonicNow())",self.relay_m)
+        self.assertIn("if (source!=GVMSourceVietMap) break;",self.relay_m)
 
     def test_warning_has_a_clear_path(self):
         self.assertIn("GVMCMURelaySetUpcomingSpeed(0, 0)", self.source)

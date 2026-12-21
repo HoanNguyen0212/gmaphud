@@ -2,6 +2,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include <notify.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef GVM_OUTPUT_NAMESPACE
 #define GVM_OUTPUT_NAMESPACE "com.chou.gmaphud"
@@ -118,19 +119,33 @@ BOOL GVMPublishSourceOutput(NSDictionary *output,NSTimeInterval now,BOOL force) 
     }
 }
 NSDictionary *GVMReadSourceOutput(NSTimeInterval now) {
-    @synchronized(NSProcessInfo.processInfo) {
-        uint64_t selected=0, afterSelection=0, before=0, after=0, frameSelection=0;
-        if (!Selection(&selected)) return nil;
-        NSUInteger sourceID=GVMSourceIDForSelection(selected);
-        if (!GVMSourceEnabled(sourceID)) return nil;
-        GVMOutputEndpoint *endpoint=Endpoint(sourceID);
-        if (!endpoint || !Read(endpoint->tokens[0],&before) || !Read(endpoint->tokens[1],&frameSelection)) return nil;
-        GVMOutputWords words={0};
-        for (NSUInteger i=0;i<GVMOutputWordCount;i++) if (!Read(endpoint->tokens[i+2],&words.words[i])) return nil;
-        if (!Read(endpoint->tokens[0],&after) || !Selection(&afterSelection) ||
-            !GVMOutputFrameReadable(before,after,selected,afterSelection,frameSelection,sourceID)) return nil;
-        return GVMDecodeSourceOutput(sourceID,words,now);
+    static const int kMaxAttempts = 6;
+    static const useconds_t kBaseBackoffUs = 250;
+    for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
+        BOOL contended = NO;
+        @synchronized(NSProcessInfo.processInfo) {
+            uint64_t selected=0, afterSelection=0, before=0, after=0, frameSelection=0;
+            if (!Selection(&selected)) return nil;
+            NSUInteger sourceID=GVMSourceIDForSelection(selected);
+            if (!GVMSourceEnabled(sourceID)) return nil;
+            GVMOutputEndpoint *endpoint=Endpoint(sourceID);
+            if (!endpoint || !Read(endpoint->tokens[0],&before) || !Read(endpoint->tokens[1],&frameSelection)) return nil;
+            if (before==0 || (before&255)!=GVMOutputSchemaVersion || (before>>8)==0) return nil;
+            if (((before>>8)&1)!=0 || frameSelection!=selected) {
+                contended = YES;
+            } else {
+                GVMOutputWords words={0};
+                for (NSUInteger i=0;i<GVMOutputWordCount;i++) if (!Read(endpoint->tokens[i+2],&words.words[i])) return nil;
+                if (!Read(endpoint->tokens[0],&after) || !Selection(&afterSelection)) return nil;
+                if (GVMOutputFrameReadable(before,after,selected,afterSelection,frameSelection,sourceID))
+                    return GVMDecodeSourceOutput(sourceID,words,now);
+                contended = (after!=before || afterSelection!=selected || frameSelection!=selected);
+            }
+        }
+        if (!contended) return nil;
+        if (attempt + 1 < kMaxAttempts) usleep((useconds_t)(kBaseBackoffUs * (attempt + 1)));
     }
+    return nil;
 }
 NSString *GVMOutputRequestName(NSUInteger sourceID) {
     return GVMSourceEnabled(sourceID) ? [Prefix() stringByAppendingFormat:@".source.%lu.request",(unsigned long)sourceID] : nil;

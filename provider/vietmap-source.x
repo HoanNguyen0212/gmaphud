@@ -12,6 +12,8 @@
 #import "source-transport.h"
 #import "vietmap-output.h"
 #import "vietmap-alert-assets.h"
+#import "vietmap-road-probe.h"
+#import "hud-current-road.h"
 #import "cmu-hud-relay.h"
 #import "tpms-state.h"
 #import "carplay-nav-hook.h"
@@ -83,7 +85,10 @@ static void BridgeLog(NSString *message) {
 }
 
 static void GVMRelayUpcomingSpeedWarning(NSNumber *currentLimitNumber, NSTimeInterval now) {
-    (void)now;
+    if (!(upcomingReceived>0 && now>=upcomingReceived && now-upcomingReceived<=5.0)) {
+        GVMCMURelaySetUpcomingSpeed(0, 0);
+        return;
+    }
     NSUInteger currentLimit = [currentLimitNumber isKindOfClass:NSNumber.class]
         ? currentLimitNumber.unsignedIntegerValue : 0;
     NSUInteger nextLimit = 0;
@@ -104,7 +109,7 @@ static void GVMRelayUpcomingSpeedWarning(NSNumber *currentLimitNumber, NSTimeInt
     }
     if (currentLimit > 0 && nextLimit > 0 && nextDistance <= GVM_AHEAD_WARNING_DISTANCE_METERS &&
         nextLimit < currentLimit) {
-        GVMCMURelaySetUpcomingSpeed(nextLimit, nextDistance);
+        GVMCMURelaySetUpcomingSpeedAt(nextLimit, nextDistance, upcomingReceived);
     } else {
         GVMCMURelaySetUpcomingSpeed(0, 0);
     }
@@ -124,7 +129,7 @@ static void GVMRelayResidentialAlert(NSTimeInterval now) {
     GVMResidentialAlertState upcomingState = GVMResidentialAlertNone;
     NSUInteger upcomingDistance = NSUIntegerMax;
     if (upcomingAlerts.count > 0 && upcomingReceived > 0 &&
-        now >= upcomingReceived && (now - upcomingReceived) <= kResidentialAlertMaxAge) {
+        now >= upcomingReceived && (now - upcomingReceived) <= 5.0) {
         for (NSDictionary *raw in upcomingAlerts) {
             NSDictionary *alert = GVMVietMapOutputAlert(raw, upcomingReceived);
             NSUInteger alertType = [alert[@"type"] unsignedIntegerValue];
@@ -139,7 +144,7 @@ static void GVMRelayResidentialAlert(NSTimeInterval now) {
             NSNumber *distance = alert[@"distance"];
             if (![distance isKindOfClass:NSNumber.class]) continue;
             NSUInteger candidateDistance = distance.unsignedIntegerValue;
-            if (candidateDistance > GVM_AHEAD_WARNING_DISTANCE_METERS) continue;
+            if (!candidateDistance || candidateDistance > GVM_AHEAD_WARNING_DISTANCE_METERS) continue;
             if (upcomingState == GVMResidentialAlertNone || candidateDistance < upcomingDistance) {
                 upcomingState = candidateState;
                 upcomingDistance = candidateDistance;
@@ -186,7 +191,7 @@ static void GVMRelayResidentialAlert(NSTimeInterval now) {
     }
 
     if (upcomingState != GVMResidentialAlertNone) {
-        GVMCMURelaySetResidentialAlert(upcomingState, upcomingDistance);
+        GVMCMURelaySetResidentialAlertAt(upcomingState, upcomingDistance, upcomingReceived);
     } else if (sResidentialTransitionState != GVMResidentialAlertNone && now <= sResidentialTransitionUntil) {
         GVMCMURelaySetResidentialAlert(sResidentialTransitionState, 0);
     } else {
@@ -256,6 +261,110 @@ static NSUInteger SaveNavigationImages(id payload,NSString *path,NSUInteger save
         for (NSUInteger i=0;i<MIN([payload count],32);i++) saved=SaveNavigationImages(payload[i],[path stringByAppendingFormat:@"%@%lu",path.length ? @"." : @"",(unsigned long)i],saved);
     return saved;
 }
+static NSMutableSet<NSString *> *sRoadProbeMethodChannels;
+static NSMutableSet<NSString *> *sRoadProbeEventChannels;
+static NSMutableDictionary *sRoadSchemaState;
+static NSMutableDictionary *sRoadChannelsState;
+static NSTimeInterval sRoadProbeLastMiss = 0;
+
+static void GVMFlushRoadProbeChannelsLocked(NSTimeInterval stamp, NSTimeInterval now) {
+    if (!sRoadChannelsState || [[sRoadChannelsState objectForKey:@"gate"] doubleValue] != stamp) {
+        sRoadChannelsState = [NSMutableDictionary new];
+    }
+    NSString *mLine = GVMRoadProbeChannelsLine(@"method", [sRoadProbeMethodChannels allObjects] ?: @[], sRoadChannelsState, stamp, now);
+    NSString *eLine = GVMRoadProbeChannelsLine(@"event", [sRoadProbeEventChannels allObjects] ?: @[], sRoadChannelsState, stamp, now);
+    if (mLine || eLine) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (mLine) BridgeLog(mLine);
+            if (eLine) BridgeLog(eLine);
+        });
+    }
+}
+
+static void GVMRecordRegisteredChannel(BOOL isEvent, NSString *name) {
+    if (![name isKindOfClass:NSString.class] || ![name length]) return;
+    NSString *safe = GVMRoadProbeSanitizeChannel(name);
+    NSString *gate = [NSTemporaryDirectory() stringByAppendingPathComponent:@"gmaphud-road-probe.enable"];
+    @synchronized([VMNavSource class]) {
+        NSMutableSet<NSString *> *target = isEvent ? sRoadProbeEventChannels : sRoadProbeMethodChannels;
+        if (!target) {
+            target = [NSMutableSet set];
+            if (isEvent) sRoadProbeEventChannels = target;
+            else sRoadProbeMethodChannels = target;
+        }
+        if ([target count] >= 64 || [target containsObject:safe]) return;
+        [target addObject:safe];
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        NSTimeInterval stamp = GVMRoadProbeGate(gate, now);
+        if (stamp > 0) {
+            sRoadProbeLastMiss = 0;
+            GVMFlushRoadProbeChannelsLocked(stamp, now);
+        }
+    }
+}
+
+static void GVMObserveRoadSchemaPayload(NSString *scope, id payload) {
+    NSString *gate = [NSTemporaryDirectory() stringByAppendingPathComponent:@"gmaphud-road-probe.enable"];
+    @synchronized([VMNavSource class]) {
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        if (sRoadProbeLastMiss > 0 && now >= sRoadProbeLastMiss && (now - sRoadProbeLastMiss) < 1.0) return;
+        NSTimeInterval stamp = GVMRoadProbeGate(gate, now);
+        if (!stamp) {
+            sRoadProbeLastMiss = now;
+            sRoadSchemaState = nil;
+            sRoadChannelsState = nil;
+            return;
+        }
+        sRoadProbeLastMiss = 0;
+        if (!sRoadSchemaState || [[sRoadSchemaState objectForKey:@"gate"] doubleValue] != stamp) {
+            sRoadSchemaState = [NSMutableDictionary new];
+            sRoadChannelsState = [NSMutableDictionary new];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((180 - (now - stamp)) * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @synchronized([VMNavSource class]) {
+                    if ([[sRoadSchemaState objectForKey:@"gate"] doubleValue] == stamp) sRoadSchemaState = nil;
+                    if ([[sRoadChannelsState objectForKey:@"gate"] doubleValue] == stamp) sRoadChannelsState = nil;
+                }
+            });
+        }
+        GVMFlushRoadProbeChannelsLocked(stamp, now);
+        NSString *line = GVMRoadProbeSchemaLine(scope, payload, sRoadSchemaState, stamp, now);
+        if (line) {
+            dispatch_async(dispatch_get_main_queue(), ^{ BridgeLog(line); });
+        }
+    }
+}
+
+// A separate, opt-in schema probe. Do not enable image/alert capture or change the original reply.
+static void ObserveRoadSchema(NSDictionary *patch, BOOL replace) {
+    NSString *gate=[NSTemporaryDirectory() stringByAppendingPathComponent:@"gmaphud-road-probe.enable"];
+    static NSMutableDictionary *state;
+    @synchronized([VMNavSource class]) {
+        NSTimeInterval now=NSDate.date.timeIntervalSince1970;
+        NSTimeInterval stamp=GVMRoadProbeGate(gate,now);
+        if (!stamp) {
+            state=nil;
+            sRoadSchemaState=nil;
+            sRoadChannelsState=nil;
+            return;
+        }
+        sRoadProbeLastMiss=0;
+        if (!state || [[state objectForKey:@"gate"] doubleValue]!=stamp) {
+            state=[NSMutableDictionary new];
+            // Forget comparison values even if VietMap stops delivering overlays.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((180-(now-stamp))*NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @synchronized([VMNavSource class]) {
+                    if ([[state objectForKey:@"gate"] doubleValue]==stamp) state=nil;
+                }
+            });
+        }
+        NSString *line=GVMRoadProbeLine(patch,replace,state,stamp,now);
+        if (line) BridgeLog(line);
+    }
+    GVMObserveRoadSchemaPayload(replace ? @"overlay:replace" : @"overlay:patch", patch);
+}
+
 static void ObserveAlerts(NSString *method,id payload,NSUInteger accepted,NSTimeInterval received) {
     NSString *gate=[NSTemporaryDirectory() stringByAppendingPathComponent:@"gmaphud-alert-observation.enable"];
     NSDate *modified=[[NSFileManager.defaultManager attributesOfItemAtPath:gate error:nil] fileModificationDate];
@@ -593,6 +702,7 @@ static Ivar eventChannelNameIvar = NULL;
 
 static void SetEventStreamHandler(id channel, SEL selector, id handler) {
     NSString *name = GetChannelName(channel, eventChannelNameIvar);
+    GVMRecordRegisteredChannel(YES, name);
     if (!handler) {
         originalEventSetHandler(channel, selector, handler);
         return;
@@ -611,12 +721,19 @@ static void SetEventStreamHandler(id channel, SEL selector, id handler) {
         isTargetChannel = YES;
     }
     
-    if (!isTargetChannel) {
+    BOOL isExtraProbeChannel = (!isTargetChannel && GVMRoadProbeShouldObserveEventChannel(name));
+    if (!isTargetChannel && !isExtraProbeChannel) {
         originalEventSetHandler(channel, selector, handler);
         return;
     }
     
-    BridgeLog([NSString stringWithFormat:@"Hooking TPMS EventChannel: %@", name ?: @"unknown"]);
+    if (isTargetChannel) {
+        BridgeLog([NSString stringWithFormat:@"Hooking TPMS EventChannel: %@", name ?: @"unknown"]);
+    }
+    static const void *kGVMStreamChannelNameKey = &kGVMStreamChannelNameKey;
+    static const void *kGVMStreamIsTPMSKey = &kGVMStreamIsTPMSKey;
+    objc_setAssociatedObject(handler, kGVMStreamChannelNameKey, [name copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(handler, kGVMStreamIsTPMSKey, @(isTargetChannel), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     Class handlerClass = [handler class];
     SEL onListenSel = NSSelectorFromString(@"onListenWithArguments:eventSink:");
     Method m = class_getInstanceMethod(handlerClass, onListenSel);
@@ -626,13 +743,25 @@ static void SetEventStreamHandler(id channel, SEL selector, id handler) {
         __block id (*origOnListen)(id, SEL, id, id) = (id (*)(id, SEL, id, id))method_getImplementation(m);
         NSString *chanName = [name copy];
         id newImp = ^(id selfHandler, id args, id eventSink) {
-            BridgeLog([NSString stringWithFormat:@"TPMS event sink registered on %@", chanName ?: @"channel"]);
+            NSString *instChan = objc_getAssociatedObject(selfHandler, kGVMStreamChannelNameKey);
+            NSNumber *isTPMSObj = objc_getAssociatedObject(selfHandler, kGVMStreamIsTPMSKey);
+            if (!instChan && !isTPMSObj) {
+                return origOnListen(selfHandler, onListenSel, args, eventSink);
+            }
+            NSString *resolvedChan = instChan ?: chanName;
+            BOOL isTPMS = [isTPMSObj boolValue];
+            if (isTPMS) {
+                BridgeLog([NSString stringWithFormat:@"TPMS event sink registered on %@", resolvedChan ?: @"channel"]);
+            }
             id wrappedSink = ^(id event) {
                 @try {
-                    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-                    GVMProcessTirePayload(event, now);
+                    if (isTPMS) {
+                        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+                        GVMProcessTirePayload(event, now);
+                    }
+                    GVMObserveRoadSchemaPayload(GVMRoadProbeScopeEvent(resolvedChan), event);
                 } @catch (NSException *ex) {
-                    BridgeLog([NSString stringWithFormat:@"TPMS stream exception: %@", ex]);
+                    if (isTPMS) BridgeLog([NSString stringWithFormat:@"TPMS stream exception: %@", ex]);
                 }
                 if (eventSink) ((void (^)(id))eventSink)(event);
             };
@@ -671,6 +800,11 @@ static void (*originalInvokeMethod)(id, SEL, NSString *, id) = NULL;
 static void HookedInvokeMethod(id selfChannel, SEL _cmd, NSString *method, id arguments) {
     if (originalInvokeMethod) originalInvokeMethod(selfChannel, _cmd, method, arguments);
     @try {
+        NSString *chName = GetChannelName(selfChannel, channelNameIvar);
+        GVMRecordRegisteredChannel(NO, chName);
+        if (GVMRoadProbeShouldObserveInvokeChannel(chName)) {
+            GVMObserveRoadSchemaPayload(GVMRoadProbeScopeMethod(@"minvoke", chName, method), arguments);
+        }
         NSString *mLower = [method lowercaseString];
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if ([mLower containsString:@"tpms"] || [mLower containsString:@"tire"] ||
@@ -689,6 +823,11 @@ static void (*originalInvokeMethodWithResult)(id, SEL, NSString *, id, id) = NUL
 static void HookedInvokeMethodWithResult(id selfChannel, SEL _cmd, NSString *method, id arguments, id callback) {
     if (originalInvokeMethodWithResult) originalInvokeMethodWithResult(selfChannel, _cmd, method, arguments, callback);
     @try {
+        NSString *chName = GetChannelName(selfChannel, channelNameIvar);
+        GVMRecordRegisteredChannel(NO, chName);
+        if (GVMRoadProbeShouldObserveInvokeChannel(chName)) {
+            GVMObserveRoadSchemaPayload(GVMRoadProbeScopeMethod(@"minvoke", chName, method), arguments);
+        }
         NSString *mLower = [method lowercaseString];
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if ([mLower containsString:@"tpms"] || [mLower containsString:@"tire"] ||
@@ -921,6 +1060,9 @@ static void GVMHandleVietMapProgress(id args, NSTimeInterval received) {
 
 static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler handler) {
     NSString *name = GetChannelName(channel, channelNameIvar);
+#ifdef VM_GOOGLE_MAPS_RELAY
+    GVMRecordRegisteredChannel(NO, name);
+#endif
     if (!handler) {
         originalSetHandler(channel, selector, handler);
         return;
@@ -940,6 +1082,19 @@ static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler hand
         isTargetChannel = YES;
     }
     
+#ifdef VM_GOOGLE_MAPS_RELAY
+    if (!isTargetChannel && GVMRoadProbeShouldWrapExtraMethodChannel(name)) {
+        NSString *probeChan = [name copy];
+        VMFlutterHandler probeWrapped = ^(id<VMFlutterMethodCall> call, VMFlutterResult result) {
+            @try {
+                GVMObserveRoadSchemaPayload(GVMRoadProbeScopeMethod(@"mcall", probeChan, [call method]), [call arguments]);
+            } @catch (__unused NSException *probeError) {}
+            handler(call, result);
+        };
+        originalSetHandler(channel, selector, probeWrapped);
+        return;
+    }
+#endif
     if (!isTargetChannel) {
         originalSetHandler(channel, selector, handler);
         return;
@@ -960,6 +1115,11 @@ static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler hand
         @try {
 #ifdef VM_GOOGLE_MAPS_RELAY
             NSString *cMethod = [call method];
+            BOOL isOverlayCall = ([name isEqualToString:@"vietmap_car_method_channel"] &&
+                                  [cMethod isEqualToString:@"updateMapOverlayData"]);
+            if (!isOverlayCall) {
+                GVMObserveRoadSchemaPayload(GVMRoadProbeScopeMethod(@"mcall", name, cMethod), [call arguments]);
+            }
             NSString *methodLower = [cMethod lowercaseString];
             BOOL isTireCall = [methodLower containsString:@"tpms"] ||
                               [methodLower containsString:@"tire"] ||
@@ -1054,7 +1214,21 @@ static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler hand
                 if (valid) {
                     NSUInteger shape=(update[0][@"speed"] ? 1 : 0) | (update[0][@"speedLimit"] ? 2 : 0) | ([update[1] boolValue] ? 4 : 0);
                     dispatch_async(dispatch_get_main_queue(), ^{ GVMDiagnosticsRecord(GVMDiagnosticShape,shape); });
+#ifdef VM_GOOGLE_MAPS_RELAY
+                    @try {
+                        NSDictionary *rawPatch=GVMVietMapOverlayPatch([call arguments]);
+                        BOOL replace=[update[1] boolValue];
+                        NSString *current=GVMHUDCurrentRoad(rawPatch,replace);
+                        if (current) GVMCMURelaySetCurrentRoad(current);
+                        ObserveRoadSchema(rawPatch,replace);
+                    } @catch (__unused NSException *probeError) {}
+#endif
                 }
+#ifdef VM_GOOGLE_MAPS_RELAY
+                else {
+                    GVMObserveRoadSchemaPayload(GVMRoadProbeScopeMethod(@"mcall", name, @"updateMapOverlayData"), [call arguments]);
+                }
+#endif
                 dispatch_async(dispatch_get_main_queue(), ^{ GVMDiagnosticsRecord(GVMDiagnosticPayload,valid ? 1 : 2); });
             }
         } @catch (__unused NSException *exception) {}

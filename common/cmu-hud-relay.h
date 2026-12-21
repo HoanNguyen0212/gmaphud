@@ -26,11 +26,16 @@ typedef NS_ENUM(NSUInteger, GVMResidentialAlertState) {
 // Call on every upcoming lower speed-limit warning. `distanceMeters` is the
 // distance to the next sign; both values 0 clear the warning.
 void GVMCMURelaySetUpcomingSpeed(NSUInteger limitKmh, NSUInteger distanceMeters);
+void GVMCMURelaySetUpcomingSpeedAt(NSUInteger limitKmh, NSUInteger distanceMeters, NSTimeInterval receivedAt);
 
 // Call on upcoming or crossing residential area alerts (enter/exit).
 // Pass GVMResidentialAlertNone to clear. `distanceMeters == 0` is valid for
 // crossing/transition confirmation banners.
 void GVMCMURelaySetResidentialAlert(GVMResidentialAlertState state, NSUInteger distanceMeters);
+void GVMCMURelaySetResidentialAlertAt(GVMResidentialAlertState state, NSUInteger distanceMeters, NSTimeInterval receivedAt);
+
+// Only explicit current-road fields. Never supply a turn destination here.
+void GVMCMURelaySetCurrentRoad(NSString *road);
 
 // Call on navigation maneuver updates. Pass 0 for iconID / distanceM to clear.
 void GVMCMURelaySetNav(NSUInteger iconID, NSUInteger distanceMeters, NSString *roadName);

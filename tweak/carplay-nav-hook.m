@@ -185,7 +185,7 @@ NSString *GVMExtractRoadName(NSString *instruction) {
     }
     clean = GVMNormalizeVietnameseForHUD(clean);
     // Mazda CX-5 HUD text field safe limit: 28 UTF-16 characters.
-    if ([clean length] > 28) clean = [clean substringToIndex:28];
+    // Fit at word boundaries in the final HUD renderer, not at UTF-16 offset 28.
     return [clean stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 }
 
@@ -408,8 +408,8 @@ uint16_t GVMMapGMSManeuverToMazdaHUD(NSUInteger gmsManeuver) {
 // ── Pure-C 24x24 Geodesic + Roundabout-Ring Maneuver Mask Classifier ────────
 // Classifies a 24x24 foreground intensity mask (0..255, row 0 = visual top)
 // into Mazda HUD icon IDs: straight(1), left(2), right(3), slight left(4),
-// slight right(5), sharp right(9), U-turn right(10), sharp left(11),
-// U-turn left(13), roundabout right(40)/straight(43)/left(46).
+// slight right(5), destination(8/33/34), sharp right(9), U-turn right(10),
+// sharp left(11), U-turn left(13), roundabout right(40)/straight(43)/left(46).
 uint16_t GVMClassifyManeuverMask24(const uint8_t mask[24 * 24], char *debugOut, size_t debugSize) {
     if (debugOut && debugSize > 0) debugOut[0] = '\0';
     if (!mask) return 0;
@@ -491,7 +491,119 @@ uint16_t GVMClassifyManeuverMask24(const uint8_t mask[24 * 24], char *debugOut, 
         }
     }
 
-    if (holeCnt >= 8) {
+    // 1b. Distinguish destination map-pin icons (small circular head hole, 2..14 px)
+    // from roundabout rings (single large center hole, >=15 px) and ferry silhouettes.
+    if (holeCnt >= 2 && holeCnt <= 14) {
+        uint8_t cVis[576];
+        memset(cVis, 0, sizeof(cVis));
+        int cStackX[576], cStackY[576];
+        int comp0 = 0, comp1 = 0, compCount = 0;
+        int largestId = -1;
+        int compId[576];
+        memset(compId, -1, sizeof(compId));
+        for (int y = 0; y < 24; y++) {
+            for (int x = 0; x < 24; x++) {
+                int idx = y * 24 + x;
+                if (!ringFg[idx] || cVis[idx]) continue;
+                int cid = compCount++;
+                int sp = 0, sz = 0;
+                cVis[idx] = 1;
+                cStackX[sp] = x; cStackY[sp] = y; sp++;
+                while (sp > 0) {
+                    sp--;
+                    int cx = cStackX[sp], cy = cStackY[sp];
+                    compId[cy * 24 + cx] = cid;
+                    sz++;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = cx + dx, ny = cy + dy;
+                            if (nx >= 0 && nx < 24 && ny >= 0 && ny < 24) {
+                                int nidx = ny * 24 + nx;
+                                if (ringFg[nidx] && !cVis[nidx]) {
+                                    cVis[nidx] = 1;
+                                    cStackX[sp] = nx; cStackY[sp] = ny; sp++;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (sz > comp0) { comp1 = comp0; comp0 = sz; largestId = cid; }
+                else if (sz > comp1) { comp1 = sz; }
+            }
+        }
+        double hx = hxSum / (double)holeCnt;
+        double hy = hySum / (double)holeCnt;
+        if (compCount >= 2 && comp0 >= 45 && comp1 >= 45 && ringCnt <= 210) {
+            if (debugOut && debugSize > 0) {
+                snprintf(debugOut, debugSize, "dest2 h=%d hx=%.1f c=%d,%d", holeCnt, hx, comp0, comp1);
+            }
+            if (hx < 11.0) return 33; // HUD_DESTINATION_LEFT
+            if (hx > 12.0) return 34; // HUD_DESTINATION_RIGHT
+            return 8;
+        }
+        int rMinY = 23, rMaxY = 0;
+        int rowW[24];
+        memset(rowW, 0, sizeof(rowW));
+        for (int y = 0; y < 24; y++) {
+            for (int x = 0; x < 24; x++) {
+                if (compId[y * 24 + x] == largestId) {
+                    rowW[y]++;
+                    if (y < rMinY) rMinY = y;
+                    if (y > rMaxY) rMaxY = y;
+                }
+            }
+        }
+        int midY = rMinY + (rMaxY - rMinY) / 2;
+        int topW = 0;
+        for (int y = rMinY; y <= midY; y++) if (rowW[y] > topW) topW = rowW[y];
+        int bot3 = 0;
+        for (int y = (rMaxY >= 2 ? rMaxY - 2 : 0); y <= rMaxY; y++) bot3 += rowW[y];
+        if (ringCnt >= 50 && ringCnt <= 155 &&
+            hy < (double)(rMinY + rMaxY) * 0.52 &&
+            topW >= 7 && bot3 <= 8) {
+            if (debugOut && debugSize > 0) {
+                snprintf(debugOut, debugSize, "dest h=%d n=%d tw=%d b3=%d", holeCnt, ringCnt, topW, bot3);
+            }
+            return 8; // HUD_DESTINATION
+        }
+    }
+
+    if (holeCnt >= 15) {
+        uint8_t hVis[576];
+        memset(hVis, 0, sizeof(hVis));
+        int holeCompCnt = 0;
+        for (int y = 0; y < 24; y++) {
+            for (int x = 0; x < 24; x++) {
+                int idx = y * 24 + x;
+                if (ringFg[idx] || vis[idx] || hVis[idx]) continue;
+                holeCompCnt++;
+                int hHead = 0, hTail = 0;
+                hVis[idx] = 1;
+                bfsX[hTail] = x; bfsY[hTail] = y; hTail++;
+                while (hHead < hTail) {
+                    int cx = bfsX[hHead], cy = bfsY[hHead];
+                    hHead++;
+                    for (int d = 0; d < 4; d++) {
+                        int nx = cx + kDir4[d][0];
+                        int ny = cy + kDir4[d][1];
+                        if (nx >= 0 && nx < 24 && ny >= 0 && ny < 24) {
+                            int nidx = ny * 24 + nx;
+                            if (!ringFg[nidx] && !vis[nidx] && !hVis[nidx]) {
+                                hVis[nidx] = 1;
+                                bfsX[hTail] = nx; bfsY[hTail] = ny; hTail++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (ringCnt > 215 || holeCompCnt >= 2) {
+            if (debugOut && debugSize > 0) {
+                snprintf(debugOut, debugSize, "nonrb h=%d hc=%d n=%d", holeCnt, holeCompCnt, ringCnt);
+            }
+            return 1; // Dense cabin or multi-window ferry icon, never a roundabout
+        }
         double hx = hxSum / (double)holeCnt;
         double hy = hySum / (double)holeCnt;
         double rIn = sqrt((double)holeCnt / kPi);

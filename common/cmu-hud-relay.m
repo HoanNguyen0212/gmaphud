@@ -14,6 +14,12 @@
 #include <time.h>
 #include <errno.h>
 #include <notify.h>
+#include "hud-policy.h"
+#import "source-transport.h"
+#import "source-output.h"
+#define GVM_CURRENT_ROAD_WORD_COUNT 6
+#define GVM_CURRENT_ROAD_MAX_BYTES (8 * GVM_CURRENT_ROAD_WORD_COUNT)
+
 
 #ifndef IP_BOUND_IF
 #define IP_BOUND_IF 25
@@ -39,7 +45,24 @@ static const NSTimeInterval kHeartbeatInterval = 2.5;
 #ifndef GVM_AHEAD_WARNING_DISTANCE_METERS
 #define GVM_AHEAD_WARNING_DISTANCE_METERS 500
 #endif
-static const NSUInteger kAheadWarningIcon = 12; // Mazda HUD flag glyph
+#if !defined(GVM_RELAY_VIETMAP_SOURCE)
+static const NSUInteger kAheadWarningIcon = 25; // Mazda HUD car-warning glyph (candidate)
+static const NSUInteger kCurrentRoadIcon = 24; // Mazda HUD car-front glyph (candidate; 18 is blank on CX-5)
+static GVMHudSchedulerState sPolicy;
+static GVMHudSchedulerOutput sRendered;
+static dispatch_source_t sFrameTimer;
+static double sLastManeuver;
+static const NSTimeInterval kCurrentRoadContentionGraceS = 2.0;
+static NSString *sLastGoodCurrentRoad;
+static double sLastGoodCurrentRoadAt;
+static double sCurrentRoadContendedSince;
+#else
+static const NSTimeInterval kCurrentRoadRepublishIntervalS = 5.0;
+static char sLastPublishedRoad[GVM_CURRENT_ROAD_MAX_BYTES + 1];
+static size_t sLastPublishedRoadLen;
+static NSTimeInterval sLastPublishedRoadAt;
+static BOOL sLastPublishedRoadValid;
+#endif
 
 // ── State (serialized on sRelayQueue; sLastDatagram guarded by sLock) ──────
 static id sLock;
@@ -63,8 +86,10 @@ static const NSTimeInterval kLimitZeroGraceSeconds = 4.0;
 static NSTimeInterval sLimitZeroSince;
 
 static NSUInteger sNavIcon;
+#if !defined(GVM_RELAY_VIETMAP_SOURCE)
 static NSUInteger sNavDist;
 static NSString *sNavRoad;
+#endif
 static NSTimeInterval sLastNavSend;
 
 static NSUInteger sAheadLimit;
@@ -83,6 +108,17 @@ static int sGoogleNavToken = -1;
 static int sGoogleHeartbeatToken = -1;
 static int sAheadSpeedToken = -1;
 static int sResidentialAlertToken = -1;
+static const char *kCurrentRoadNotifyHdr = "com.chou.gmaphud.cmu.current-road.hdr";
+static const char *kCurrentRoadNotifyWords[GVM_CURRENT_ROAD_WORD_COUNT] = {
+    "com.chou.gmaphud.cmu.current-road.w0",
+    "com.chou.gmaphud.cmu.current-road.w1",
+    "com.chou.gmaphud.cmu.current-road.w2",
+    "com.chou.gmaphud.cmu.current-road.w3",
+    "com.chou.gmaphud.cmu.current-road.w4",
+    "com.chou.gmaphud.cmu.current-road.w5",
+};
+static int sCurrentRoadHdrToken = -1;
+static int sCurrentRoadWordTokens[GVM_CURRENT_ROAD_WORD_COUNT] = {-1, -1, -1, -1, -1, -1};
 static const NSTimeInterval kSharedStateTTL = 10.0;
 
 typedef struct {
@@ -137,6 +173,12 @@ static void GVMEnsureNotifyTokens(void) {
     if (sGoogleHeartbeatToken < 0) notify_register_check(kGoogleHeartbeatNotify, &sGoogleHeartbeatToken);
     if (sAheadSpeedToken < 0) notify_register_check(kAheadSpeedNotify, &sAheadSpeedToken);
     if (sResidentialAlertToken < 0) notify_register_check(kResidentialAlertNotify, &sResidentialAlertToken);
+    if (sCurrentRoadHdrToken < 0) notify_register_check(kCurrentRoadNotifyHdr, &sCurrentRoadHdrToken);
+    for (size_t i = 0; i < GVM_CURRENT_ROAD_WORD_COUNT; i++) {
+        if (sCurrentRoadWordTokens[i] < 0) {
+            notify_register_check(kCurrentRoadNotifyWords[i], &sCurrentRoadWordTokens[i]);
+        }
+    }
 }
 
 static void GVMPublishGoogleHeartbeat(BOOL active) {
@@ -174,13 +216,17 @@ static BOOL GVMGoogleProcessAlive(void) {
     return heartbeat <= now + 1000 && now >= heartbeat && now - heartbeat <= ttl;
 }
 
-static void GVMPublishAheadState(NSUInteger limit, NSUInteger distance) {
+static void GVMPublishAheadStateAt(NSUInteger limit, NSUInteger distance, NSTimeInterval receivedAt) {
     GVMEnsureNotifyTokens();
     if (sAheadSpeedToken < 0) return;
-    uint64_t now = GVMNowMilliseconds() & 0xFFFFFFFFFFULL;
+    uint64_t now = HUDObservationStamp(receivedAt, MonotonicNow());
     uint64_t packed = (now << 24) | ((uint64_t)(limit & 0xFF) << 16) | (uint64_t)(distance & 0xFFFF);
     notify_set_state(sAheadSpeedToken, packed);
     notify_post(kAheadSpeedNotify);
+}
+
+static void GVMPublishAheadState(NSUInteger limit, NSUInteger distance) {
+    GVMPublishAheadStateAt(limit, distance, MonotonicNow());
 }
 
 static GVMSharedAheadState GVMReadSharedAheadState(void) {
@@ -202,7 +248,7 @@ static GVMSharedAheadState GVMReadSharedAheadState(void) {
     return result;
 }
 
-static void GVMPublishResidentialState(GVMResidentialAlertState state, NSUInteger distance) {
+static void GVMPublishResidentialStateAt(GVMResidentialAlertState state, NSUInteger distance, NSTimeInterval receivedAt) {
     GVMEnsureNotifyTokens();
     if (sResidentialAlertToken < 0) return;
     if (state != GVMResidentialAlertEnter && state != GVMResidentialAlertExit) {
@@ -210,10 +256,14 @@ static void GVMPublishResidentialState(GVMResidentialAlertState state, NSUIntege
         notify_post(kResidentialAlertNotify);
         return;
     }
-    uint64_t now = GVMNowMilliseconds() & 0xFFFFFFFFFFULL;
+    uint64_t now = HUDObservationStamp(receivedAt, MonotonicNow());
     uint64_t packed = (now << 24) | ((uint64_t)((NSUInteger)state & 0xFF) << 16) | (uint64_t)(distance & 0xFFFF);
     notify_set_state(sResidentialAlertToken, packed);
     notify_post(kResidentialAlertNotify);
+}
+
+static void GVMPublishResidentialState(GVMResidentialAlertState state, NSUInteger distance) {
+    GVMPublishResidentialStateAt(state, distance, MonotonicNow());
 }
 
 static GVMSharedResidentialState GVMReadSharedResidentialState(void) {
@@ -239,6 +289,172 @@ static GVMSharedResidentialState GVMReadSharedResidentialState(void) {
     return result;
 }
 
+#if defined(GVM_RELAY_VIETMAP_SOURCE)
+static void GVMPublishCurrentRoadState(NSString *road, BOOL force) {
+    GVMEnsureNotifyTokens();
+    if (sCurrentRoadHdrToken < 0) return;
+    for (size_t i = 0; i < GVM_CURRENT_ROAD_WORD_COUNT; i++) {
+        if (sCurrentRoadWordTokens[i] < 0) return;
+    }
+    char fitted[GVM_HUD_MAX_TEXT_BYTES]={0};
+    GVMHudFitRoad(road.precomposedStringWithCanonicalMapping.UTF8String, fitted);
+    size_t byteLen=strlen(fitted);
+    if (byteLen>GVM_CURRENT_ROAD_MAX_BYTES) byteLen=0;
+    uint64_t words[GVM_CURRENT_ROAD_WORD_COUNT]={0};
+    for (size_t i=0;i<byteLen;i++) words[i/8] |= (uint64_t)(uint8_t)fitted[i] << ((i%8)*8);
+
+    uint64_t prevHdr = 0;
+    (void)notify_get_state(sCurrentRoadHdrToken, &prevHdr);
+    uint64_t prevSeq = (prevHdr >> 46) & 0x3FFFFULL;
+    size_t prevLen = (size_t)(prevHdr & 0x3FULL);
+    NSTimeInterval nowMono = MonotonicNow();
+    BOOL headerHealthy = (prevHdr != 0 && prevSeq != 0 && (prevSeq & 1ULL) == 0 && prevLen == byteLen);
+    BOOL sameAsCached = (sLastPublishedRoadValid && sLastPublishedRoadLen == byteLen &&
+                         memcmp(sLastPublishedRoad, fitted, byteLen) == 0);
+    // Avoid rewriting unchanged road strings across 8 notifyd IPC calls on
+    // every overlay tick; refresh periodically well inside the 15 s TTL, and
+    // always publish changes or explicit clears immediately.
+    if (!force && headerHealthy && sameAsCached) {
+        if (byteLen == 0) return;
+        if (nowMono >= sLastPublishedRoadAt &&
+            (nowMono - sLastPublishedRoadAt) < kCurrentRoadRepublishIntervalS) {
+            return;
+        }
+    }
+
+    uint64_t oddSeq = ((prevSeq + 1ULL) | 1ULL) & 0x3FFFFULL;
+    uint64_t commitSeq = (oddSeq + 1ULL) & 0x3FFFFULL;
+    if (commitSeq == 0) commitSeq = 2;
+    uint64_t nowMs = (uint64_t)(nowMono * 1000.0) & 0xFFFFFFFFFFULL;
+
+    uint64_t oddHdr = (oddSeq << 46) | (nowMs << 6) | ((uint64_t)byteLen & 0x3FULL);
+    uint64_t commitHdr = (commitSeq << 46) | (nowMs << 6) | ((uint64_t)byteLen & 0x3FULL);
+    size_t wordsToWrite = (byteLen + 7) / 8;
+    sLastPublishedRoadValid = NO;
+    if (notify_set_state(sCurrentRoadHdrToken, oddHdr) != NOTIFY_STATUS_OK) return;
+    for (size_t i = 0; i < wordsToWrite; i++) {
+        if (notify_set_state(sCurrentRoadWordTokens[i], words[i]) != NOTIFY_STATUS_OK) return;
+    }
+    if (notify_set_state(sCurrentRoadHdrToken, commitHdr) != NOTIFY_STATUS_OK) return;
+    memset(sLastPublishedRoad, 0, sizeof(sLastPublishedRoad));
+    if (byteLen > 0) memcpy(sLastPublishedRoad, fitted, byteLen);
+    sLastPublishedRoadLen = byteLen;
+    sLastPublishedRoadAt = nowMono;
+    sLastPublishedRoadValid = YES;
+    notify_post(kCurrentRoadNotifyHdr);
+}
+
+#else
+typedef NS_ENUM(NSInteger, GVMCurrentRoadReadStatus) {
+    GVMCurrentRoadReadClear = 0,
+    GVMCurrentRoadReadOK = 1,
+    GVMCurrentRoadReadContended = 2,
+};
+static const int kCurrentRoadReadMaxAttempts = 6;
+static const useconds_t kCurrentRoadReadBaseBackoffUs = 250;
+
+static int GVMCurrentRoadUnpackWords(const uint64_t words[GVM_CURRENT_ROAD_WORD_COUNT],
+                                     size_t byteLen,
+                                     char *out, size_t outCap) {
+    if (!words || !out || outCap == 0) return 0;
+    out[0] = '\0';
+    if (byteLen > GVM_CURRENT_ROAD_MAX_BYTES || byteLen + 1 > outCap) return 0;
+    for (size_t i = 0; i < byteLen; i++) {
+        out[i] = (char)((words[i / 8] >> ((i % 8) * 8)) & 0xFFULL);
+    }
+    out[byteLen] = '\0';
+    return 1;
+}
+
+static NSString *GVMReadSharedCurrentRoadState(double *roadAt, GVMCurrentRoadReadStatus *outStatus) {
+    if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+    GVMEnsureNotifyTokens();
+    if (sCurrentRoadHdrToken < 0) return @"";
+    for (size_t i = 0; i < GVM_CURRENT_ROAD_WORD_COUNT; i++) {
+        if (sCurrentRoadWordTokens[i] < 0) return @"";
+    }
+    BOOL sawContention = NO;
+    for (int attempt = 0; attempt < kCurrentRoadReadMaxAttempts; attempt++) {
+        uint64_t before = 0;
+        if (notify_get_state(sCurrentRoadHdrToken, &before) != NOTIFY_STATUS_OK || before == 0) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        uint64_t seqBefore = (before >> 46) & 0x3FFFFULL;
+        if (seqBefore == 0) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        if ((seqBefore & 1ULL) != 0) {
+            sawContention = YES;
+            if (attempt + 1 < kCurrentRoadReadMaxAttempts) {
+                usleep((useconds_t)(kCurrentRoadReadBaseBackoffUs * (attempt + 1)));
+            }
+            continue;
+        }
+        size_t byteLen = (size_t)(before & 0x3FULL);
+        uint64_t stampMs = (before >> 6) & 0xFFFFFFFFFFULL;
+        NSTimeInterval age = MonotonicNow() - ((NSTimeInterval)stampMs / 1000.0);
+        if (byteLen == 0 || byteLen > GVM_CURRENT_ROAD_MAX_BYTES ||
+            age < 0 || age > GVM_HUD_CURRENT_ROAD_TTL_S) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        uint64_t words[GVM_CURRENT_ROAD_WORD_COUNT] = {0};
+        size_t wordsToRead = (byteLen + 7) / 8;
+        BOOL ok = YES;
+        for (size_t i = 0; i < wordsToRead; i++) {
+            if (notify_get_state(sCurrentRoadWordTokens[i], &words[i]) != NOTIFY_STATUS_OK) {
+                ok = NO;
+                break;
+            }
+        }
+        if (!ok) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        uint64_t after = 0;
+        if (notify_get_state(sCurrentRoadHdrToken, &after) != NOTIFY_STATUS_OK) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        if (after != before) {
+            sawContention = YES;
+            if (attempt + 1 < kCurrentRoadReadMaxAttempts) {
+                usleep((useconds_t)(kCurrentRoadReadBaseBackoffUs * (attempt + 1)));
+            }
+            continue;
+        }
+        char buf[GVM_CURRENT_ROAD_MAX_BYTES + 1] = {0};
+        if (!GVMCurrentRoadUnpackWords(words, byteLen, buf, sizeof(buf))) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        NSString *decoded = [[NSString alloc] initWithBytes:buf length:byteLen encoding:NSUTF8StringEncoding];
+        if (!decoded) {
+            if (outStatus) *outStatus = GVMCurrentRoadReadClear;
+            return @"";
+        }
+        if (roadAt) *roadAt = (double)stampMs / 1000.0;
+        if (outStatus) *outStatus = GVMCurrentRoadReadOK;
+        return decoded;
+    }
+    if (outStatus) {
+        *outStatus = sawContention ? GVMCurrentRoadReadContended : GVMCurrentRoadReadClear;
+    }
+    return @"";
+}
+#endif
+
+void GVMCMURelaySetCurrentRoad(NSString *road) {
+#if defined(GVM_RELAY_VIETMAP_SOURCE)
+    (void)GVMRelayQueue();
+    @synchronized(sLock) { GVMPublishCurrentRoadState(road ?: @"", NO); }
+#else
+    (void)road;
+#endif
+}
+
 static void LogRelay(const char *targetIP, int targetPort, const char *buf, size_t len, ssize_t sent, int err) {
     static int logCount = 0;
     if (sent < 0 && (++logCount % 10 != 1)) return; // Debounce errors
@@ -258,6 +474,8 @@ static void LogRelay(const char *targetIP, int targetPort, const char *buf, size
     cleanBuf[copyLen] = '\0';
     if (copyLen > 0 && cleanBuf[copyLen - 1] == '\n') cleanBuf[copyLen - 1] = '\0';
 
+    // Local log does not need a record of the current street.
+    if (!strncmp(cleanBuf,"NAV 24 ",7)) snprintf(cleanBuf,sizeof(cleanBuf),"NAV 24 0 [road]");
     char logLine[512];
     const char *dstIP = targetIP ?: "unknown";
     if (sent >= 0) {
@@ -710,6 +928,7 @@ static void SendTimeSync(void) {
 }
 
 // Format and send "NAV <icon_id> <dist_m> <road_name>\n".
+static void SendNav(NSUInteger iconID, NSUInteger distM, NSString *road) __attribute__((unused));
 static void SendNav(NSUInteger iconID, NSUInteger distM, NSString *road) {
     if (!road) road = @"";
     // Keep UTF-8: the CMU-side HUD sender normalizes only glyphs absent from
@@ -766,47 +985,95 @@ static BOOL ResidentialActive(void) {
            sResidentialDist <= GVM_AHEAD_WARNING_DISTANCE_METERS;
 }
 
-// Merge the optional VietMap warnings with the actual Google maneuver. When
-// Google is not navigating, use a flag + compact 2-byte-UTF-8-safe Vietnamese
-// text; when Google is navigating, keep its icon/distance and decorate only the
-// road strip (speed-drop warnings take priority over residential zone banners).
+// Single writer: only the Google process owns UDP. Treat slot IDs separately
+// from the CMU protocol. A turn always keeps its own icon, metres and road.
 static void SendEffectiveNav(void) {
-    // Google Maps owns the maneuver channel. VietMap may publish the compact
-    // warning only while Google is idle; it never forwards its own arrow.
-#if defined(GVM_RELAY_VIETMAP_SOURCE)
-    if (GVMGoogleProcessAlive()) return;
-#endif
-    BOOL aheadActive = AheadActive();
-    BOOL resActive = ResidentialActive();
-    if (sNavIcon > 0) {
-        NSString *road = sNavRoad ?: @"";
-        if (aheadActive) {
-            road = road.length > 0
-                ? [NSString stringWithFormat:@"[%lu/%lum] %@",
-                   (unsigned long)sAheadLimit, (unsigned long)sAheadDist, road]
-                : [NSString stringWithFormat:@"[%lu/%lum]",
-                   (unsigned long)sAheadLimit, (unsigned long)sAheadDist];
-        } else if (resActive) {
-            NSString *tag = (sResidentialState == GVMResidentialAlertEnter) ? @"Vào KDC" : @"Ra KDC";
-            NSString *prefix = (sResidentialDist > 0)
-                ? [NSString stringWithFormat:@"[%@/%lum]", tag, (unsigned long)sResidentialDist]
-                : [NSString stringWithFormat:@"[%@]", tag];
-            road = road.length > 0
-                ? [NSString stringWithFormat:@"%@ %@", prefix, road]
-                : prefix;
-        }
-        SendNav(sNavIcon, sNavDist, road);
-    } else if (aheadActive) {
-        NSString *warning = [NSString stringWithFormat:@"Max %lu km/h",
-                             (unsigned long)sAheadLimit];
-        SendNav(kAheadWarningIcon, sAheadDist, warning);
-    } else if (resActive) {
-        NSString *label = (sResidentialState == GVMResidentialAlertEnter)
-            ? @"Vào khu dân cư" : @"Ra khu dân cư";
-        SendNav(kAheadWarningIcon, sResidentialDist, label);
-    } else {
-        SendNav(0, 0, @"");
+#if !defined(GVM_RELAY_VIETMAP_SOURCE)
+    if (!sRelayStarted) return;
+    double now=MonotonicNow();
+    if (sNavIcon && (now < sLastManeuver || now-sLastManeuver>15.0)) {
+        sNavIcon=0; sNavDist=0; sNavRoad=nil;
+        GVMPublishGoogleNavigation(NO);
     }
+    NSDictionary *sample=GVMReadSourceOutput(now);
+    NSUInteger source=sample ? [sample[@"sourceID"] unsignedIntegerValue] : GVMSelectedSourceID();
+    GVMHudSchedulerInput in={0};
+    in.navIcon=(uint16_t)sNavIcon;
+    in.navDist=(uint32_t)sNavDist;
+    in.navRoad=sNavRoad.UTF8String;
+    NSDictionary *speed=sample[@"speed"], *limit=sample[@"speedLimit"];
+    in.currentSpeedKmh=HUDRecent([speed[@"receivedAt"] doubleValue],now,5.0)
+        ? [speed[@"value"] intValue] : -1;
+    double limitAt=[limit[@"receivedAt"] doubleValue];
+    if ([limit[@"value"] unsignedIntegerValue]==sCurrentLimit) in.currentLimitKmh=(uint32_t)sCurrentLimit;
+    double roadAt=0;
+    NSString *road=nil;
+    if (source==GVMSourceVietMap) {
+        GVMCurrentRoadReadStatus roadStatus=GVMCurrentRoadReadClear;
+        NSString *freshRoad=GVMReadSharedCurrentRoadState(&roadAt,&roadStatus);
+        if (roadStatus==GVMCurrentRoadReadOK) {
+            road=freshRoad;
+            sLastGoodCurrentRoad=freshRoad;
+            sLastGoodCurrentRoadAt=roadAt;
+            sCurrentRoadContendedSince=0;
+        } else if (roadStatus==GVMCurrentRoadReadContended && sLastGoodCurrentRoad.length) {
+            if (sCurrentRoadContendedSince==0) sCurrentRoadContendedSince=now;
+            if (HUDRecent(sLastGoodCurrentRoadAt,now,GVM_HUD_CURRENT_ROAD_TTL_S) &&
+                now>=sCurrentRoadContendedSince &&
+                now-sCurrentRoadContendedSince<=kCurrentRoadContentionGraceS) {
+                road=sLastGoodCurrentRoad;
+                roadAt=sLastGoodCurrentRoadAt;
+            } else {
+                sLastGoodCurrentRoad=nil;
+                sLastGoodCurrentRoadAt=0;
+                sCurrentRoadContendedSince=0;
+            }
+        } else {
+            sLastGoodCurrentRoad=nil;
+            sLastGoodCurrentRoadAt=0;
+            sCurrentRoadContendedSince=0;
+        }
+    } else {
+        sLastGoodCurrentRoad=nil;
+        sLastGoodCurrentRoadAt=0;
+        sCurrentRoadContendedSince=0;
+    }
+    in.currentRoad=road.UTF8String;
+    HUDObservation obs[6]={0}; size_t count=0;
+    if (source==GVMSourceVietMap) {
+        GVMSharedAheadState ahead=GVMReadSharedAheadState();
+        GVMSharedResidentialState zone=GVMReadSharedResidentialState();
+        if (ahead.limit) obs[count++]=(HUDObservation){GVM_ALERT_TYPE_SPEED_LIMIT,
+            (uint32_t)ahead.limit,(uint32_t)ahead.distance,ahead.updatedAt};
+        if (!sNavIcon && zone.state!=GVMResidentialAlertNone) {
+            uint32_t type=zone.state==GVMResidentialAlertEnter ? GVM_ALERT_TYPE_RESIDENTIAL_START : GVM_ALERT_TYPE_RESIDENTIAL_END;
+            obs[count++]=(HUDObservation){type,0,(uint32_t)zone.distance,zone.updatedAt};
+        }
+    }
+    // Non-speed alerts already passed the provider's schema and source checks.
+    // Keep all sign candidates (even rises): HUDPlan resolves nearest/conflicts.
+    for (NSDictionary *alert in sample[@"alerts"]) {
+        if (source!=GVMSourceVietMap) break;
+        if (count>=sizeof(obs)/sizeof(obs[0])) break;
+        uint32_t type=[alert[@"type"] unsignedIntValue];
+        if (type==GVM_ALERT_TYPE_RESIDENTIAL_START || type==GVM_ALERT_TYPE_RESIDENTIAL_END) continue;
+        NSNumber *distance=alert[@"distance"];
+        if (![distance isKindOfClass:NSNumber.class]) continue;
+        NSNumber *value=alert[@"value"];
+        uint32_t number=[value isKindOfClass:NSNumber.class] ? value.unsignedIntValue : 0;
+        obs[count++]=(HUDObservation){type,number,distance.unsignedIntValue,[alert[@"receivedAt"] doubleValue]};
+    }
+    GVMHudSchedulerOutput frame=HUDPlan(&sPolicy,in,roadAt,limitAt,obs,count,now);
+    BOOL changed=frame.icon!=sRendered.icon || frame.dist!=sRendered.dist || strcmp(frame.text,sRendered.text)!=0;
+    if (!changed && (!frame.icon || now-sLastNavSend<kHeartbeatInterval)) return;
+    NSUInteger icon=frame.icon;
+    if (icon==GVM_HUD_ICON_VIETMAP_ALERT) icon=kAheadWarningIcon;
+    else if (icon==GVM_HUD_ICON_CURRENT_ROAD) icon=kCurrentRoadIcon;
+    NSString *label=[NSString stringWithUTF8String:frame.text];
+    if (!label) return;
+    SendNav(icon,frame.dist,label);
+    sRendered=frame;
+#endif
 }
 
 static void HeartbeatTick(void) __attribute__((unused));
@@ -840,11 +1107,7 @@ static void HeartbeatTick(void) {
         }
     }
     // Heartbeat: resend the active Google maneuver or the 500 m warnings.
-    if (sharedWarningChanged || sNavIcon > 0 || AheadActive() || ResidentialActive()) {
-        if (sharedWarningChanged || now - sLastNavSend >= kHeartbeatInterval) {
-            SendEffectiveNav();
-        }
-    }
+    if (sharedWarningChanged) SendEffectiveNav();
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -861,6 +1124,7 @@ void GVMCMURelayStart(void) {
         sResidentialDist = 0;
         GVMPublishAheadState(0, 0);
         GVMPublishResidentialState(GVMResidentialAlertNone, 0);
+        GVMPublishCurrentRoadState(@"", YES);
     }
     return;
 #else
@@ -890,6 +1154,9 @@ void GVMCMURelayStart(void) {
         sNavIcon = 0;
         sNavDist = 0;
         sNavRoad = nil;
+        sLastGoodCurrentRoad = nil;
+        sLastGoodCurrentRoadAt = 0;
+        sCurrentRoadContendedSince = 0;
         sAheadLimit = 0;
         sAheadDist = 0;
         sResidentialState = GVMResidentialAlertNone;
@@ -909,6 +1176,13 @@ void GVMCMURelayStart(void) {
                                   (uint64_t)(0.25 * NSEC_PER_SEC));
         dispatch_source_set_event_handler(sTimer, ^{ HeartbeatTick(); });
         dispatch_resume(sTimer);
+        GVMHudSchedulerReset(&sPolicy);
+        memset(&sRendered,0,sizeof(sRendered));
+        // Same serial queue, independent clock; a phase tick is not a UDP heartbeat.
+        sFrameTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,queue);
+        dispatch_source_set_timer(sFrameTimer,DISPATCH_TIME_NOW,250*NSEC_PER_MSEC,20*NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(sFrameTimer, ^{ @autoreleasepool { SendEffectiveNav(); } });
+        dispatch_resume(sFrameTimer);
     });
 #endif
 }
@@ -955,6 +1229,13 @@ void GVMCMURelaySetLimit(NSUInteger limitKmh) {
 }
 
 void GVMCMURelaySetUpcomingSpeed(NSUInteger limitKmh, NSUInteger distanceMeters) {
+    GVMCMURelaySetUpcomingSpeedAt(limitKmh, distanceMeters, MonotonicNow());
+}
+
+void GVMCMURelaySetUpcomingSpeedAt(NSUInteger limitKmh, NSUInteger distanceMeters, NSTimeInterval receivedAt) {
+#if !defined(GVM_RELAY_VIETMAP_SOURCE)
+    (void)receivedAt;
+#endif
     dispatch_queue_t queue = GVMRelayQueue();
     if (limitKmh < 5 || limitKmh > 140 || distanceMeters == 0 ||
         distanceMeters > GVM_AHEAD_WARNING_DISTANCE_METERS) {
@@ -966,7 +1247,7 @@ void GVMCMURelaySetUpcomingSpeed(NSUInteger limitKmh, NSUInteger distanceMeters)
     @synchronized(sLock) {
         sAheadLimit = limitKmh;
         sAheadDist = distanceMeters;
-        GVMPublishAheadState(limitKmh, distanceMeters);
+        GVMPublishAheadStateAt(limitKmh, distanceMeters, receivedAt);
     }
     // The source process publishes shared state only. Google Maps is the
     // single writer of LIMIT/NAV datagrams to the CMU.
@@ -987,6 +1268,13 @@ void GVMCMURelaySetUpcomingSpeed(NSUInteger limitKmh, NSUInteger distanceMeters)
 }
 
 void GVMCMURelaySetResidentialAlert(GVMResidentialAlertState state, NSUInteger distanceMeters) {
+    GVMCMURelaySetResidentialAlertAt(state, distanceMeters, MonotonicNow());
+}
+
+void GVMCMURelaySetResidentialAlertAt(GVMResidentialAlertState state, NSUInteger distanceMeters, NSTimeInterval receivedAt) {
+#if !defined(GVM_RELAY_VIETMAP_SOURCE)
+    (void)receivedAt;
+#endif
     dispatch_queue_t queue = GVMRelayQueue();
     if ((state != GVMResidentialAlertEnter && state != GVMResidentialAlertExit) ||
         distanceMeters > GVM_AHEAD_WARNING_DISTANCE_METERS) {
@@ -998,7 +1286,7 @@ void GVMCMURelaySetResidentialAlert(GVMResidentialAlertState state, NSUInteger d
     @synchronized(sLock) {
         sResidentialState = state;
         sResidentialDist = distanceMeters;
-        GVMPublishResidentialState(state, distanceMeters);
+        GVMPublishResidentialStateAt(state, distanceMeters, receivedAt);
     }
     // The source process publishes shared state only. Google Maps is the
     // single writer of LIMIT/NAV datagrams to the CMU.
@@ -1025,7 +1313,7 @@ void GVMCMURelaySetNav(NSUInteger iconID, NSUInteger distanceMeters, NSString *r
     (void)roadName;
     return;
 #else
-    NSString *safeRoad = [roadName copy] ?: @"";
+    NSString *safeRoad = [roadName precomposedStringWithCanonicalMapping] ?: @"";
     dispatch_async(GVMRelayQueue(), ^{
         if (sLastSyncSend == 0) SendTimeSync();
 
@@ -1043,6 +1331,7 @@ void GVMCMURelaySetNav(NSUInteger iconID, NSUInteger distanceMeters, NSString *r
             return;
         }
 
+        sLastManeuver=MonotonicNow();
         BOOL changed = (sNavIcon != iconID) ||
                        (sNavDist != distanceMeters) ||
                        ![sNavRoad isEqualToString:safeRoad];
@@ -1066,6 +1355,7 @@ void GVMCMURelayStop(void) {
     @synchronized(sLock) {
         GVMPublishAheadState(0, 0);
         GVMPublishResidentialState(GVMResidentialAlertNone, 0);
+        GVMPublishCurrentRoadState(@"", YES);
         sAheadLimit = 0;
         sAheadDist = 0;
         sResidentialState = GVMResidentialAlertNone;
@@ -1076,6 +1366,9 @@ void GVMCMURelayStop(void) {
     dispatch_async(queue, ^{
         GVMPublishGoogleHeartbeat(NO);
         GVMPublishGoogleNavigation(NO);
+        if (sFrameTimer) { dispatch_source_cancel(sFrameTimer); sFrameTimer=nil; }
+        GVMHudSchedulerReset(&sPolicy);
+        memset(&sRendered,0,sizeof(sRendered));
         if (sTimer) {
             dispatch_source_cancel(sTimer);
             sTimer = nil;
@@ -1112,6 +1405,9 @@ void GVMCMURelayStop(void) {
         sNavIcon = 0;
         sNavDist = 0;
         sNavRoad = nil;
+        sLastGoodCurrentRoad = nil;
+        sLastGoodCurrentRoadAt = 0;
+        sCurrentRoadContendedSince = 0;
     });
 #endif
 }

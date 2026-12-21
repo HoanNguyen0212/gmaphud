@@ -40,6 +40,10 @@ xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework Foundation \
 
 xcrun clang -Wall -Wextra -Werror "$source_dir/tests/background-policy-tests.c" -o "$test_dir/background-policy"
 "$test_dir/background-policy"
+xcrun clang -Wall -Wextra -Werror -fobjc-arc -framework Foundation -I"$source_dir/provider" \
+  "$source_dir/tests/road-probe-tests.m" -o "$test_dir/road-probe"
+"$test_dir/road-probe"
+python3 "$source_dir/tests/road-probe-integration-tests.py"
 python3 "$source_dir/tests/check-runner-tests.py"
 python3 "$source_dir/tests/cmu-hud-relay-tests.py"
 python3 "$source_dir/tests/cmu-wifi-autoconnect-tests.py"

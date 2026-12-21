@@ -339,6 +339,59 @@ int main(void) {
     memset(g, 0, sizeof(g)); draw_ring(g, 11, 13, 5.5, 3.0); fill_rect(g, 10, 18, 12, 22); fill_rect(g, 16, 10, 20, 12); draw_line(g, 22, 11, 19, 8, 1.25); draw_line(g, 22, 11, 19, 14, 1.25);
     check_mask("rb_right", g, 40);
 
+    /* V2.1.5 regression vectors: destination pins (8/33/34) and ferry silhouettes (1) must never misclassify as roundabout */
+    /* Center teardrop destination pin with small upper circular hole (holeCnt ~ 8) */
+    memset(g, 0, sizeof(g));
+    for (int y = 3; y <= 12; y++) {
+        for (int x = 6; x <= 16; x++) {
+            double d = hypot((double)x - 11.0, (double)y - 7.5);
+            if (d <= 4.8 && d >= 1.7) g[y * 24 + x] = 255;
+        }
+    }
+    for (int y = 13; y <= 19; y++) {
+        int half = (19 - y) / 2;
+        fill_rect(g, 11 - half, y, 11 + half, y);
+    }
+    check_mask("dest_center", g, 8);
+
+    /* Two-component DESTINATION_LEFT (pin left + arrow right) */
+    memset(g, 0, sizeof(g));
+    for (int y = 5; y <= 13; y++) {
+        for (int x = 2; x <= 10; x++) {
+            double d = hypot((double)x - 6.0, (double)y - 9.0);
+            if (d <= 3.8 && d >= 1.5) g[y * 24 + x] = 255;
+        }
+    }
+    fill_rect(g, 4, 13, 8, 15); fill_rect(g, 5, 16, 7, 18);
+    fill_rect(g, 15, 6, 19, 20); draw_line(g, 17, 4, 13, 8, 1.2); draw_line(g, 17, 4, 21, 8, 1.2);
+    check_mask("dest_left", g, 33);
+
+    /* Two-component DESTINATION_RIGHT (pin right + arrow left) */
+    memset(g, 0, sizeof(g));
+    for (int y = 5; y <= 13; y++) {
+        for (int x = 13; x <= 21; x++) {
+            double d = hypot((double)x - 17.0, (double)y - 9.0);
+            if (d <= 3.8 && d >= 1.5) g[y * 24 + x] = 255;
+        }
+    }
+    fill_rect(g, 15, 13, 19, 15); fill_rect(g, 16, 16, 18, 18);
+    fill_rect(g, 4, 6, 8, 20); draw_line(g, 6, 4, 2, 8, 1.2); draw_line(g, 6, 4, 10, 8, 1.2);
+    check_mask("dest_right", g, 34);
+
+    /* Dense single-hole cabin (FERRY_BOAT geometry: ringCnt > 215) -> HUD_STRAIGHT (1) */
+    memset(g, 0, sizeof(g));
+    fill_rect(g, 2, 3, 21, 20);
+    for (int y = 6; y <= 10; y++) for (int x = 8; x <= 15; x++) g[y * 24 + x] = 0;
+    check_mask("ferry_dense", g, 1);
+
+    /* Multi-window cabin (FERRY_TRAIN geometry: holeCompCnt >= 2) -> HUD_STRAIGHT (1) */
+    memset(g, 0, sizeof(g));
+    fill_rect(g, 4, 3, 19, 18);
+    for (int y = 5; y <= 8; y++) for (int x = 6; x <= 17; x++) g[y * 24 + x] = 0;
+    for (int y = 11; y <= 13; y++) for (int x = 6; x <= 9; x++) g[y * 24 + x] = 0;
+    for (int y = 11; y <= 13; y++) for (int x = 14; x <= 17; x++) g[y * 24 + x] = 0;
+    check_mask("ferry_multi_hole", g, 1);
+
     return 0;
 }
 '''

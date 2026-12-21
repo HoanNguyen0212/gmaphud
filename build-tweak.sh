@@ -11,19 +11,20 @@ case "$scheme" in
   rootful) package_scheme= ;;
   *) echo "Usage: $0 [all|rootless|rootful]" >&2; exit 1 ;;
 esac
-build_dir=$(mktemp -d /tmp/gmaphud-build.XXXXXX)
+build_dir=$(mktemp -d "${TMPDIR:?}/gmaphud-build.XXXXXX")
 trap 'rm -rf "$build_dir"' EXIT HUP INT TERM
 cp -R "$source_dir/tweak/." "$build_dir/"
 cp "$source_dir"/common/alert-state.[mh] "$source_dir"/common/speed-state.[mh] "$source_dir"/common/test-state.[mh] "$source_dir"/common/speed-presentation.[mh] "$build_dir/"
 cp "$source_dir"/common/tpms-state.[mh] "$build_dir/"
 cp "$source_dir"/common/diagnostics.[mh] "$build_dir/"
 cp "$source_dir"/common/source-output.[mh] "$source_dir"/common/source-transport.[mh] "$build_dir/"
-cp "$source_dir"/common/cmu-hud-relay.[mh] "$source_dir"/common/cmu-wifi-autoconnect.[mh] "$source_dir"/common/tpms-state.[mh] "$build_dir/"
+cp "$source_dir"/common/cmu-hud-relay.[mh] "$source_dir"/common/cmu-hud-scheduler.h "$source_dir"/common/hud-policy.h "$source_dir"/common/cmu-wifi-autoconnect.[mh] "$source_dir"/common/tpms-state.[mh] "$build_dir/"
 cp "$source_dir/provider/gofa-payload.swift" "$build_dir/"
 cp "$source_dir"/provider/vietmap-output.[mh] "$source_dir"/provider/waze-output.[mh] "$build_dir/"
 cp "$source_dir/diagnostics/cmu-http-probe.c" "$build_dir/"
 cp "$source_dir"/common/placement-state.[mh] "$source_dir"/common/guidance-state.[mh] "$build_dir/"
 cp "$source_dir/provider/vietmap-source.x" "$build_dir/vietmap-source.x"
+cp "$source_dir"/provider/vietmap-road-probe.h "$source_dir"/provider/hud-current-road.h "$build_dir/"
 cp "$source_dir/provider/"background-location.[mh] "$build_dir/"
 cp "$source_dir/provider/"nav-source.[mh] "$source_dir/provider/"nav-payload.[mh] "$source_dir/provider/"vietmap-alert-assets.[mh] "$build_dir/"
 notice_dir="$build_dir/layout/usr/share/doc/com.chou.googlemaps.vietmap"

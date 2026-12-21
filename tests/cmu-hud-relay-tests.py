@@ -58,7 +58,7 @@ class CMUHudRelaySourceTests(unittest.TestCase):
     def test_upcoming_speed_warning_reuses_supported_nav_protocol(self):
         self.assertIn('GVMCMURelaySetUpcomingSpeed', self.header)
         self.assertIn('void GVMCMURelaySetUpcomingSpeed(', self.impl)
-        self.assertIn('Max %lu km/h', self.impl)
+        self.assertIn('Max %u km/h', (root/'common/cmu-hud-scheduler.h').read_text())
         # The Google process owns the UDP socket; the source process publishes
         # the upcoming sign through Darwin notify state only.
         self.assertIn("GVM_RELAY_VIETMAP_SOURCE", self.impl)
@@ -78,18 +78,21 @@ class CMUHudRelaySourceTests(unittest.TestCase):
         self.assertIn('GVMReadSharedResidentialState', self.impl)
         self.assertIn('GVMRefreshSharedResidentialState', self.impl)
         self.assertIn('ResidentialActive', self.impl)
-        self.assertIn('Vào KDC', self.impl)
-        self.assertIn('Ra KDC', self.impl)
-        self.assertIn('Vào khu dân cư', self.impl)
-        self.assertIn('Ra khu dân cư', self.impl)
-        # All residential HUD banners must be 1- or 2-byte UTF-8 only (Mazda HUD font safe)
-        for label in ['Vào KDC', 'Ra KDC', 'Vào khu dân cư', 'Ra khu dân cư']:
-            for ch in label:
-                self.assertLessEqual(len(ch.encode('utf-8')), 2, f"{ch!r} in {label!r} exceeds 2 UTF-8 bytes")
-        # Ahead speed reduction takes priority over residential alert in SendEffectiveNav
-        eff_idx = self.impl.index('static void SendEffectiveNav(void)')
-        eff_body = self.impl[eff_idx:eff_idx + 1800]
-        self.assertLess(eff_body.index('if (aheadActive)'), eff_body.index('else if (resActive)'))
+        scheduler=(root/'common/cmu-hud-scheduler.h').read_text()
+        for label in ['Vào khu dân cư','Ra khu dân cư']:
+            self.assertIn(label, scheduler)
+            self.assertTrue(all(len(ch.encode())<=2 for ch in label))
+        self.assertIn('HUDPlan(&sPolicy', self.impl)
+        self.assertIn('GVMReadSourceOutput(now)', self.impl)
+        self.assertIn('GVMReadSharedCurrentRoadState',self.impl)
+        self.assertNotIn('Max %lu km/h',self.impl)
+        self.assertIn('sFrameTimer',self.impl)
+        self.assertIn('GVMHudSchedulerReset(&sPolicy)',self.impl)
+        self.assertIn('sRendered.icon',self.impl)
+        self.assertIn('GVM_HUD_ICON_VIETMAP_ALERT',self.impl)
+        self.assertIn('GVMCMURelaySetCurrentRoad', self.header)
+        self.assertIn('GVMCMURelaySetCurrentRoad', (root/'provider/vietmap-source.x').read_text())
+        # Priority, metres and expiry are exercised by source-tests.c and replay.c.
 
     def test_nav_relay_keeps_renderable_utf8(self):
         send_nav_idx = self.impl.index('static void SendNav')
@@ -154,6 +157,18 @@ class CMUHudRelaySourceTests(unittest.TestCase):
         body = self.impl[start:end]
         self.assertIn("if (iconID == 0)", body)
         self.assertIn("SendEffectiveNav();", body)
+
+    def test_v215_icon_mapping_log_redaction_and_synced_road_ttl(self):
+        policy = (root / "common/hud-policy.h").read_text()
+        self.assertIn("#define GVM_HUD_CURRENT_ROAD_TTL_S 15.0", policy)
+        self.assertIn("HUDRecent(roadAt,now,GVM_HUD_CURRENT_ROAD_TTL_S)", policy)
+        self.assertIn("kCurrentRoadIcon = 24;", self.impl)
+        self.assertIn("kAheadWarningIcon = 25;", self.impl)
+        self.assertIn('strncmp(cleanBuf,"NAV 24 ",7)', self.impl)
+        self.assertIn('"NAV 24 0 [road]"', self.impl)
+        self.assertNotIn('strncmp(cleanBuf,"NAV 18 ",7)', self.impl)
+        road_reader = self.impl.split("GVMReadSharedCurrentRoadState(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("age > GVM_HUD_CURRENT_ROAD_TTL_S", road_reader)
 
 
 class TPMSStateTests(unittest.TestCase):
@@ -378,6 +393,115 @@ class VietMapNavigationHUDTests(unittest.TestCase):
         self.assertIn("sTarget6LastResolve = now; // Always back off on failure too", relay)
         self.assertIn("kLimitZeroGraceSeconds", relay)
         self.assertIn("sLimitZeroSince", relay)
+
+    def test_current_road_seqlock_avoids_contention_flicker_and_preserves_clear(self):
+        relay = (root / "common/cmu-hud-relay.m").read_text()
+        # Distinct read status separates contention from explicit clear
+        self.assertIn("GVMCurrentRoadReadClear = 0", relay)
+        self.assertIn("GVMCurrentRoadReadOK = 1", relay)
+        self.assertIn("GVMCurrentRoadReadContended = 2", relay)
+        self.assertIn("kCurrentRoadReadMaxAttempts = 6", relay)
+        self.assertIn("kCurrentRoadReadBaseBackoffUs = 250", relay)
+        self.assertIn("usleep((useconds_t)(kCurrentRoadReadBaseBackoffUs * (attempt + 1)))", relay)
+        # Reader holds last good road only during bounded contention within TTL
+        self.assertIn("kCurrentRoadContentionGraceS = 2.0", relay)
+        self.assertIn("roadStatus==GVMCurrentRoadReadContended && sLastGoodCurrentRoad.length", relay)
+        self.assertIn("HUDRecent(sLastGoodCurrentRoadAt,now,GVM_HUD_CURRENT_ROAD_TTL_S)", relay)
+        self.assertIn("now-sCurrentRoadContendedSince<=kCurrentRoadContentionGraceS", relay)
+        # Explicit clear / non-contended empty clears cached road immediately
+        start = relay.index("if (roadStatus==GVMCurrentRoadReadOK)")
+        end = relay.index("in.currentRoad=road.UTF8String;", start)
+        branch = relay[start:end]
+        self.assertIn("else {\n            sLastGoodCurrentRoad=nil;", branch)
+        # Writer skips unchanged road republish inside TTL window, forces clear on start/stop
+        self.assertIn("kCurrentRoadRepublishIntervalS = 5.0", relay)
+        self.assertIn("if (!force && headerHealthy && sameAsCached)", relay)
+        self.assertIn("size_t wordsToWrite = (byteLen + 7) / 8;", relay)
+        self.assertGreaterEqual(relay.count('GVMPublishCurrentRoadState(@"", YES);'), 2)
+        # Source output seqlock retries on contention with backoff
+        transport = (root / "common/source-transport.m").read_text()
+        self.assertIn("static const int kMaxAttempts = 6;", transport)
+        self.assertIn("static const useconds_t kBaseBackoffUs = 250;", transport)
+        self.assertIn("usleep((useconds_t)(kBaseBackoffUs * (attempt + 1)));", transport)
+
+    def test_current_road_contention_state_machine_behavior(self):
+        # Compile and run a minimal host C harness mirroring the reader status/grace logic
+        import subprocess, tempfile
+        code = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+
+typedef enum { READ_CLEAR = 0, READ_OK = 1, READ_CONTENDED = 2 } ReadStatus;
+typedef struct {
+    char last_good[64];
+    double last_good_at;
+    double contended_since;
+} Cache;
+
+static int recent(double stamp, double now, double ttl) {
+    return stamp > 0 && now >= stamp && (now - stamp) <= ttl;
+}
+
+static const char *step(Cache *c, ReadStatus st, const char *fresh, double road_at,
+                        double now, double ttl, double grace) {
+    if (st == READ_OK) {
+        strncpy(c->last_good, fresh, sizeof(c->last_good) - 1);
+        c->last_good[sizeof(c->last_good) - 1] = '\0';
+        c->last_good_at = road_at;
+        c->contended_since = 0;
+        return fresh;
+    }
+    if (st == READ_CONTENDED && c->last_good[0]) {
+        if (c->contended_since == 0) c->contended_since = now;
+        if (recent(c->last_good_at, now, ttl) && now >= c->contended_since &&
+            (now - c->contended_since) <= grace) {
+            return c->last_good;
+        }
+    }
+    c->last_good[0] = '\0';
+    c->last_good_at = 0;
+    c->contended_since = 0;
+    return "";
+}
+
+int main(void) {
+    Cache c = {0};
+    /* Normal OK read populates cache */
+    assert(strcmp(step(&c, READ_OK, "RoadA", 10.0, 10.0, 15.0, 2.0), "RoadA") == 0);
+    /* Transient contention within grace & TTL holds RoadA (no NAV 0 flicker) */
+    assert(strcmp(step(&c, READ_CONTENDED, "", 0, 10.25, 15.0, 2.0), "RoadA") == 0);
+    assert(strcmp(step(&c, READ_CONTENDED, "", 0, 12.25, 15.0, 2.0), "RoadA") == 0);
+    /* Sustained contention beyond 2.0s grace clears */
+    assert(strcmp(step(&c, READ_CONTENDED, "", 0, 12.26, 15.0, 2.0), "") == 0);
+    /* Re-populate and verify explicit clear revokes immediately */
+    assert(strcmp(step(&c, READ_OK, "RoadB", 20.0, 20.0, 15.0, 2.0), "RoadB") == 0);
+    assert(strcmp(step(&c, READ_CLEAR, "", 0, 20.25, 15.0, 2.0), "") == 0);
+    /* Contention after TTL expiry clears immediately */
+    assert(strcmp(step(&c, READ_OK, "RoadC", 30.0, 30.0, 15.0, 2.0), "RoadC") == 0);
+    assert(strcmp(step(&c, READ_CONTENDED, "", 0, 45.01, 15.0, 2.0), "") == 0);
+    /* Recovery from brief contention resets contended_since */
+    assert(strcmp(step(&c, READ_OK, "RoadD", 50.0, 50.0, 15.0, 2.0), "RoadD") == 0);
+    assert(strcmp(step(&c, READ_CONTENDED, "", 0, 51.5, 15.0, 2.0), "RoadD") == 0);
+    assert(strcmp(step(&c, READ_OK, "RoadD", 52.0, 52.0, 15.0, 2.0), "RoadD") == 0);
+    assert(strcmp(step(&c, READ_CONTENDED, "", 0, 53.9, 15.0, 2.0), "RoadD") == 0);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            src = f"{td}/t.c"
+            binp = f"{td}/t"
+            with open(src, "w") as f:
+                f.write(code)
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", src, "-o", binp], check=True)
+            subprocess.run([binp], check=True)
+
+    def test_version_bumped_to_hud_216(self):
+        version = (root / "VERSION").read_text().strip()
+        control = (root / "tweak/control").read_text()
+        self.assertEqual(version, "0.2.36~hud2.1.6")
+        self.assertIn("Version: 0.2.36~hud2.1.6\n", control)
 
 
 if __name__ == "__main__":

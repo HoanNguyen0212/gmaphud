@@ -1,11 +1,11 @@
 #!/bin/sh
-# GMapHUD session collector: run from Mina, control an SSH-reachable 5SE.
-# Stores one dated, versioned session archive on Mina without requiring USB.
+# GMapHUD session collector: run from host, control an SSH-reachable iPhone SE.
+# Stores one dated, versioned session archive locally without requiring USB.
 set -eu
 
-PHONE_HOST="${PHONE_HOST:-mobile@100.86.242.57}"
-SSH_KEY="${SSH_KEY:-/home/hermes/.ssh/id_ed25519}"
-LOCAL_ROOT="${LOCAL_ROOT:-/srv/hermes-workspace/gmaphud-se-logs/ssh-sessions}"
+PHONE_HOST="${PHONE_HOST:-mobile@<5SE_TAILSCALE_IP>}"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+LOCAL_ROOT="${LOCAL_ROOT:-./gmaphud-se-logs/ssh-sessions}"
 REMOTE_ROOT="${REMOTE_ROOT:-/var/mobile/Documents/GMapHUD/sessions}"
 SSH_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o PubkeyAuthentication=yes -o PasswordAuthentication=no -o BatchMode=yes -o ConnectTimeout=5"
 
