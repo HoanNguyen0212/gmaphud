@@ -115,6 +115,7 @@ BOOL GVMPublishSourceOutput(NSDictionary *output,NSTimeInterval now,BOOL force) 
         if (notify_set_state(endpoint->tokens[0],((revision+1)<<8)|GVMOutputSchemaVersion)!=NOTIFY_STATUS_OK) return NO;
         endpoint->previous=words; endpoint->previousSelection=selected;
         endpoint->previousCommit=((revision+1)<<8)|GVMOutputSchemaVersion; endpoint->published=YES;
+        notify_post(GVMOutputChangedName(sourceID).UTF8String);
         return YES;
     }
 }
@@ -146,6 +147,22 @@ NSDictionary *GVMReadSourceOutput(NSTimeInterval now) {
         if (attempt + 1 < kMaxAttempts) usleep((useconds_t)(kBaseBackoffUs * (attempt + 1)));
     }
     return nil;
+}
+NSString *GVMOutputChangedName(NSUInteger sourceID) {
+    return [Prefix() stringByAppendingFormat:@".output.v1.%lu.changed",(unsigned long)sourceID];
+}
+void GVMObserveSelection(dispatch_queue_t queue,dispatch_block_t handler) {
+    if (!queue || !handler) return;
+    int token=-1;
+    notify_register_dispatch([Prefix() stringByAppendingString:@".source.selection"].UTF8String,&token,queue,
+        ^(__unused int fired) { handler(); });
+}
+void GVMObserveSourceOutput(dispatch_queue_t queue,dispatch_block_t handler) {
+    if (!queue || !handler) return;
+    int token=-1;
+    for (NSUInteger sourceID=GVMSourceVietMap;sourceID<=GVMSourceGofa;sourceID++)
+        notify_register_dispatch(GVMOutputChangedName(sourceID).UTF8String,&token,queue,^(__unused int fired) { handler(); });
+    GVMObserveSelection(queue,handler);
 }
 NSString *GVMOutputRequestName(NSUInteger sourceID) {
     return GVMSourceEnabled(sourceID) ? [Prefix() stringByAppendingFormat:@".source.%lu.request",(unsigned long)sourceID] : nil;

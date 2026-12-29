@@ -2,7 +2,7 @@ name: Build GMapHUD Tweak (iOS 15.8 Dopamine + TPMS)
 
 on:
   push:
-    branches: [ main, dev, v0.2.3-mazda-hud ]
+    branches: [ main, dev, v0.2.3-mazda-hud, hoan/v0.2.37-hud2.1.7 ]
   workflow_dispatch:
 
 jobs:
@@ -27,6 +27,22 @@ jobs:
           git clone --depth=1 https://github.com/theos/sdks.git temp_sdks || true
           cp -R temp_sdks/*.sdk . || true
           rm -rf temp_sdks
+
+      - name: Run macOS Objective-C, C, Python, and Node tests
+        env:
+          GMAPHUD_CHECK_RAW: "1"
+        run: |
+          set -euo pipefail
+          sh ./test.sh
+          TMPDIR="${RUNNER_TEMP:-/tmp}" sh ./tests/check.sh
+          python3 tests/cmu-http-probe-tests.py
+          python3 tests/cmu-log-receiver-tests.py
+          python3 tests/vietmap-ahead-warning-tests.py
+          if command -v node >/dev/null 2>&1; then
+            node --test tests/download-proxy-tests.mjs
+          else
+            echo "node not installed; skipping tests/download-proxy-tests.mjs"
+          fi
 
       - name: Build Dopamine Rootless Package (iphoneos-arm64)
         env:

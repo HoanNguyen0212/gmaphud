@@ -7,16 +7,18 @@
 #import "source-transport.h"
 #import "cmu-wifi-autoconnect.h"
 #include <notify.h>
+#include <stdio.h>
 #include <string.h>
 
 static int heartbeatToken = -1, phoneToken=-1, permissionToken = -1, locationSessionToken=-1, sourceSessionToken=-1, wakeRequestToken=-1;
+static int shownTokens[4]={-1,-1,-1,-1};
 static id assertion;
 static id locationUsageContext;
 static pid_t heldPID, googlePID;
-static unsigned attempts;
+static unsigned attempts, launchSerial;
 static double nextLaunch, nextAssertion;
 static double nextUsageContext;
-static BOOL sessionActive;
+static BOOL sessionActive, lockNoted;
 static NSInteger lastPermission = NSIntegerMin;
 static BOOL lastEnabled;
 static NSString *providerID;
@@ -25,6 +27,9 @@ static id carplayStatus;
 static BOOL wasConnected, exitCompleted, exitDeferred;
 static double disconnectedAt;
 static pid_t managedPID;
+static NSInteger cachedPermission = NSIntegerMin;
+static BOOL cachedInstalled = YES, cachedServices = YES;
+static double nextPermissionCheck, nextTickAt;
 static NSString *BundleForSource(NSUInteger source) {
     if (!GVMSourceEnabled(source)) return @"vn.vietmap.live";
     switch(source) {
@@ -137,6 +142,44 @@ static BOOL Acquire(pid_t pid) {
     else if (candidate) ((void (*)(id,SEL))objc_msgSend)(candidate,NSSelectorFromString(@"invalidate"));
     return acquired;
 }
+// FrontBoard refuses some launches while the phone is locked; that is not the source's failure.
+static BOOL LockedError(NSError *error) {
+    for (unsigned depth=0;error && depth<5;depth++) {
+        if (GVMBackgroundIsLockedError([error.domain isEqual:@"FBSOpenApplicationErrorDomain"],
+                                       (long)error.code,
+                                       [error.userInfo[@"BSErrorCodeDescription"] isEqual:@"Locked"])) return YES;
+        id underlying=error.userInfo[NSUnderlyingErrorKey];
+        error=[underlying isKindOfClass:NSError.class] ? underlying : nil;
+    }
+    return NO;
+}
+static BOOL Installed(NSString *bundle) {
+    Class workspaceClass=NSClassFromString(@"LSApplicationWorkspace");
+    id workspace=Matches(workspaceClass,@"defaultWorkspace","@",@[]) ?
+        ((id (*)(id,SEL))objc_msgSend)(workspaceClass,NSSelectorFromString(@"defaultWorkspace")) : nil;
+    if (!Matches(workspace,@"applicationIsInstalled:","B",@[@"@"])) return YES;
+    return ((BOOL (*)(id,SEL,id))objc_msgSend)(workspace,NSSelectorFromString(@"applicationIsInstalled:"),bundle);
+}
+// Whether the app is on the iPhone's screen via SpringBoard process state. When unreadable,
+// treat as visible so we never close blind.
+static BOOL Visible(NSString *bundle) {
+    Class controllerClass=NSClassFromString(@"SBApplicationController");
+    id controller=Matches(controllerClass,@"sharedInstance","@",@[]) ?
+        ((id (*)(id,SEL))objc_msgSend)(controllerClass,NSSelectorFromString(@"sharedInstance")) : nil;
+    if (!bundle || !Matches(controller,@"applicationWithBundleIdentifier:","@",@[@"@"])) return YES;
+    id application=((id (*)(id,SEL,id))objc_msgSend)(controller,NSSelectorFromString(@"applicationWithBundleIdentifier:"),bundle);
+    if (!Matches(application,@"processState","@",@[])) return YES;
+    id state=((id (*)(id,SEL))objc_msgSend)(application,NSSelectorFromString(@"processState"));
+    if (!state) return NO;
+    if (!Matches(state,@"isForeground","B",@[])) return YES;
+    return ((BOOL (*)(id,SEL))objc_msgSend)(state,NSSelectorFromString(@"isForeground"));
+}
+// Whether this source process reported a foreground scene (iPhone or CarPlay).
+static BOOL Shown(NSUInteger source,pid_t pid) {
+    uint64_t shown=0;
+    if (source<4 && shownTokens[source]>=0) notify_get_state(shownTokens[source],&shown);
+    return GVMBackgroundProcessShown((int)shown,pid);
+}
 static void Launch(void) {
     if (!providerID) providerID = @"vn.vietmap.live";
     id service = Shared(@"FBSOpenApplicationService", @"serviceWithDefaultShellEndpoint");
@@ -148,7 +191,26 @@ static void Launch(void) {
             id options = ((id (*)(id, SEL, id))objc_msgSend)(optionsClass, optSel,
                 @{@"__ActivateSuspended": @YES, @"__PromptUnlockDevice": @NO, @"__UnlockDevice": @NO});
             if (options) {
-                ((void (*)(id, SEL, id, id, id))objc_msgSend)(service, openSel, providerID, options, nil);
+                NSString *bundle = providerID;
+                unsigned attempt = attempts, serial = ++launchSerial;
+                void (^completion)(id, NSError *) = ^(__unused id process, NSError *error) {
+                    if (!error) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (LockedError(error)) {
+                            if (serial == launchSerial && [bundle isEqual:providerID] && attempts > 0) {
+                                attempts--;
+                                nextLaunch = NSProcessInfo.processInfo.systemUptime + 10;
+                            }
+                            if (!lockNoted) {
+                                lockNoted = YES;
+                                Record([NSString stringWithFormat:@"launch of %@ refused while locked; retrying without counting", bundle]);
+                            }
+                            return;
+                        }
+                        Record([NSString stringWithFormat:@"launch %u of %@ failed: %@ %ld", attempt, bundle, error.domain, (long)error.code]);
+                    });
+                };
+                ((void (*)(id, SEL, id, id, id))objc_msgSend)(service, openSel, providerID, options, completion);
                 Record([NSString stringWithFormat:@"[AutoWake] FBSOpenApplicationService suspended launch requested for %@", providerID]);
                 return;
             }
@@ -175,8 +237,8 @@ static void CloseManagedProvider(id service,NSString *reason) {
     if (!providerID || managedPID<=0 || !Matches(service,@"pidForApplication:","i",@[@"@"]) ||
         !Matches(service,@"terminateApplication:forReason:andReport:withDescription:","v",@[@"@",@"q",@"B",@"@"])) return;
     pid_t pid=((pid_t (*)(id,SEL,id))objc_msgSend)(service,NSSelectorFromString(@"pidForApplication:"),providerID);
-    // Never close a replacement process we did not manage.
-    if (pid==managedPID) {
+    // Never close a replacement process we did not manage or one currently shown on iPhone/CarPlay.
+    if (pid==managedPID && !Shown(managedSource,pid) && !Visible(providerID)) {
         ((void (*)(id,SEL,id,NSInteger,BOOL,id))objc_msgSend)(service,
             NSSelectorFromString(@"terminateApplication:forReason:andReport:withDescription:"),providerID,1,NO,reason);
         Record([NSString stringWithFormat:@"close requested source=%lu pid=%d reason=%@",(unsigned long)managedSource,pid,reason]);
@@ -185,12 +247,16 @@ static void CloseManagedProvider(id service,NSString *reason) {
 }
 static void Tick(void) {
     double now=NSProcessInfo.processInfo.systemUptime;
+    // Busy ticks ~0.9 s (so a slightly early timer never skips a tick); idle ticks ~4.9 s.
+    if (now<nextTickAt) return;
+    nextTickAt=now+GVMBackgroundTickInterval(false);
     id service=Shared(@"FBSSystemService",@"sharedService");
     NSUInteger selected=GVMSelectedSourceID();
     if (selected!=managedSource) {
         ClearLease();
         CloseManagedProvider(service,@"GMapHUD warning source changed");
         providerID=BundleForSource(selected); managedSource=selected; disconnectedAt=0;
+        lockNoted=NO; nextPermissionCheck=0;
         Record([NSString stringWithFormat:@"selected source=%lu",(unsigned long)selected]);
     }
     BOOL connected=carplayStatus && Matches(carplayStatus,@"currentSession","@",@[]) &&
@@ -228,11 +294,18 @@ static void Tick(void) {
     }
     
     BOOL enabled = BooleanPreference(CFSTR("autoWake"), YES);
-    NSInteger permission = providerID ? ProviderLocationPermission() : NSIntegerMin;
-    BOOL allowed = (permission == NSIntegerMin) || (GVMBackgroundLocationAuthorized((int)permission) && CLLocationManager.locationServicesEnabled);
+    // Permission, Location Services and installation change rarely; check every ~5 s.
+    if (now >= nextPermissionCheck) {
+        cachedPermission = providerID ? ProviderLocationPermission() : NSIntegerMin;
+        cachedServices = CLLocationManager.locationServicesEnabled;
+        cachedInstalled = !providerID || Installed(providerID);
+        nextPermissionCheck = now + 5;
+    }
+    NSInteger permission = cachedPermission;
+    BOOL allowed = (permission == NSIntegerMin) || (GVMBackgroundLocationAuthorized((int)permission) && cachedServices);
     if (permissionToken >= 0) notify_set_state(permissionToken, GVMBackgroundPermissionState(now, allowed));
     if (enabled != lastEnabled || permission != lastPermission) {
-        Record([NSString stringWithFormat:@"automatic wake enabled=%d source=%lu permission=%ld", enabled, (unsigned long)selected, (long)permission]);
+        Record([NSString stringWithFormat:@"automatic wake enabled=%d source=%lu permission=%ld installed=%d", enabled, (unsigned long)selected, (long)permission, cachedInstalled]);
         lastEnabled = enabled; lastPermission = permission;
     }
     
@@ -247,8 +320,9 @@ static void Tick(void) {
     // because iOS keeps com.google.Maps suspended for hours after CarPlay unplug, which would
     // pin VietMap Live at high CPU and drain battery.
     BOOL carplayVisible = GVMBackgroundActive(now, heartbeat);
-    BOOL shouldRun = (connected || carplayVisible || phoneVisible);
-    BOOL active = enabled && allowed && providerID && shouldRun &&
+    BOOL shouldRun = GVMBackgroundShouldRun(connected, carplayVisible, phoneVisible);
+    if (shouldRun || disconnectedAt > 0) nextTickAt = now + GVMBackgroundTickInterval(true);
+    BOOL active = enabled && allowed && cachedInstalled && providerID && shouldRun &&
         !GVMBackgroundExitHolds(autoExit, connected, phoneVisible, disconnectedAt, exitCompleted);
         
     if (!active || !service || !Matches(service, @"pidForApplication:", "i", @[@"@"])) {
@@ -269,7 +343,7 @@ static void Tick(void) {
     pid_t pid = ((pid_t (*)(id, SEL, id))objc_msgSend)(service, NSSelectorFromString(@"pidForApplication:"), providerID);
     if (heldPID && heldPID != pid) { Release(); nextAssertion = 0; }
     if (pid > 0) {
-        managedPID = pid; attempts = 0; nextLaunch = 0;
+        managedPID = pid; attempts = 0; nextLaunch = 0; lockNoted = NO;
         // Acquiring a background-active assertion resumes a suspended process as well.
         if (!assertion && now >= nextAssertion) { nextAssertion = now + 15; Acquire(pid); }
         return;
@@ -277,6 +351,15 @@ static void Tick(void) {
     managedPID = 0;
     if (now >= nextLaunch) {
         attempts++; nextLaunch = now + 10; Launch();
+    }
+}
+static void SafeTick(void) {
+    @try { Tick(); }
+    @catch (__unused NSException *exception) {
+        @try { ReleaseLocationUsage(); } @catch (__unused NSException *cleanup) {}
+        @try { Release(); } @catch (__unused NSException *cleanup) {}
+        nextUsageContext=NSProcessInfo.processInfo.systemUptime+30;
+        nextAssertion=NSProcessInfo.processInfo.systemUptime+30;
     }
 }
 __attribute__((constructor)) static void Start(void) {
@@ -290,23 +373,30 @@ __attribute__((constructor)) static void Start(void) {
         notify_register_check(GVM_BACKGROUND_PERMISSION,&permissionToken);
         notify_register_check(GVM_BACKGROUND_LOCATION_SESSION,&locationSessionToken);
         notify_register_check(GVM_BACKGROUND_LOCATION_SOURCE,&sourceSessionToken);
+        dispatch_block_t tickNow = ^{ nextTickAt = 0; SafeTick(); };
         notify_register_dispatch("com.chou.gmaphud.autowake.request", &wakeRequestToken, dispatch_get_main_queue(), ^(__unused int token) {
             Record(@"[AutoWake] Wake request signal received, triggering immediate Tick()");
-            Tick();
+            tickNow();
         });
+        const char *signals[] = {GVM_BACKGROUND_SIGNAL, GVM_BACKGROUND_PHONE_SIGNAL};
+        int token = -1;
+        for (unsigned i = 0; i < 2; i++)
+            notify_register_dispatch(signals[i], &token, dispatch_get_main_queue(), ^(__unused int fired) { tickNow(); });
+        GVMObserveSelection(dispatch_get_main_queue(), tickNow);
+        for (unsigned source = 1; source < 4; source++) {
+            char name[96];
+            snprintf(name, sizeof(name), GVM_BACKGROUND_SOURCE_SHOWN, source);
+            notify_register_check(name, &shownTokens[source]);
+            notify_register_dispatch(name, &token, dispatch_get_main_queue(), ^(__unused int fired) { tickNow(); });
+        }
         Class statusClass=NSClassFromString(@"CARSessionStatus");
         if (Matches(statusClass,@"new","@",@[])) carplayStatus=[statusClass new];
         GVMCMUWiFiAutoConnectStart();
-        Tick();
+        SafeTick();
         Record(@"supervisor 0.1.24 loaded; awaiting visible Google Maps on CarPlay or iPhone");
-        [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(__unused NSTimer *timer) {
-            @try { Tick(); }
-            @catch (__unused NSException *exception) {
-                @try { ReleaseLocationUsage(); } @catch (__unused NSException *cleanup) {}
-                @try { Release(); } @catch (__unused NSException *cleanup) {}
-                nextUsageContext=NSProcessInfo.processInfo.systemUptime+30;
-                nextAssertion=NSProcessInfo.processInfo.systemUptime+30;
-            }
-        }];
+        // Common modes, so ticks continue while SpringBoard tracks a touch.
+        [NSRunLoop.mainRunLoop addTimer:[NSTimer timerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *timer) {
+            SafeTick();
+        }] forMode:NSRunLoopCommonModes];
     });
 }

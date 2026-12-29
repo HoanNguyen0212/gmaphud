@@ -4,6 +4,7 @@
 #import <mach-o/dyld.h>
 #import <substrate.h>
 #import <notify.h>
+#include <math.h>
 #import "nav-source.h"
 #import "diagnostics.h"
 #import "background-location.h"
@@ -1110,7 +1111,7 @@ static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler hand
         NSArray *overlaySticky=nil;
         NSArray<NSNumber *> *overlayLanes=nil;
 #endif
-        id mainLimit=nil; BOOL hasMainLimit=NO;
+        id mainLimit=nil, mainSpeed=nil; BOOL hasMainLimit=NO, hasMainSpeed=NO;
         NSTimeInterval received = NSProcessInfo.processInfo.systemUptime;
         @try {
 #ifdef VM_GOOGLE_MAPS_RELAY
@@ -1169,6 +1170,13 @@ static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler hand
                 if ([[call method] isEqualToString:@"updateSpeedLimit"]) {
                     hasMainLimit=YES;
                     mainLimit=[value isKindOfClass:NSNumber.class] ? [value copy] : NSNull.null;
+                } else if ([value isKindOfClass:NSNumber.class] &&
+                           CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) {
+                    double numericSpeed=[value doubleValue];
+                    if (isfinite(numericSpeed) && numericSpeed>=0 && numericSpeed<=400) {
+                        hasMainSpeed=YES;
+                        mainSpeed=[value copy];
+                    }
                 }
                 NSString *method=[[call method] copy];
                 BOOL numeric=[value isKindOfClass:NSNumber.class];
@@ -1238,6 +1246,13 @@ static void SetMethodCallHandler(id channel, SEL selector, VMFlutterHandler hand
             id copiedLimit=mainLimit;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [source applyMainSpeedLimit:copiedLimit receivedAt:received];
+                Publish();
+            });
+        }
+        if (hasMainSpeed) {
+            id copiedSpeed=mainSpeed;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [source applyMainSpeed:copiedSpeed receivedAt:received];
                 Publish();
             });
         }

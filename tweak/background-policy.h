@@ -14,6 +14,29 @@ static inline bool GVMBackgroundMayLaunch(double now, double next, unsigned atte
 static inline bool GVMBackgroundAnyHostActive(double now, uint64_t carplay, uint64_t phone) {
     return GVMBackgroundActive(now,carplay) || GVMBackgroundActive(now,phone);
 }
+// A heartbeat after a gap (the map was hidden, or this is the first) is also posted, so the supervisor
+// wakes the source at once instead of on its next idle tick.
+static inline bool GVMHeartbeatResumed(double now, double last) {
+    return last < 0 || !isfinite(last) || now - last >= 6;
+}
+// Adaptive supervisor cadence: ~0.9 s while busy (so a slightly early timer never skips a tick),
+// ~4.9 s while idle to save SpringBoard wakeups and battery.
+static inline double GVMBackgroundTickInterval(bool busy) {
+    return busy ? 0.9 : 4.9;
+}
+// Anti-battery-drain invariant: only keep the source running when CarPlay is connected or Google Maps
+// is actively visible on CarPlay/iPhone. Never key on raw clientPID > 0.
+static inline bool GVMBackgroundShouldRun(bool connected, bool carplayVisible, bool phoneVisible) {
+    return connected || carplayVisible || phoneVisible;
+}
+// Protect a source process that reported a foreground scene (iPhone or CarPlay).
+static inline bool GVMBackgroundProcessShown(int shownPID, int pid) {
+    return pid > 0 && shownPID == pid;
+}
+// FrontBoard refuses some launches while the phone is locked; that is not the source's failure.
+static inline bool GVMBackgroundIsLockedError(bool isFBSOpenAppDomain, long code, bool descIsLocked) {
+    return (isFBSOpenAppDomain && code == 7) || descIsLocked;
+}
 static inline double GVMBackgroundRetryDelay(unsigned attempts) {
     return attempts <= 1 ? 15 : attempts == 2 ? 30 : 60;
 }
@@ -47,6 +70,9 @@ static inline bool GVMBackgroundSourceLocationActive(bool selected, int authoriz
 }
 
 #define GVM_BACKGROUND_LOCATION_SOURCE "com.chou.gmaphud.background.location-source"
+// A source app with a scene in the foreground, on the iPhone or on CarPlay, writes its pid here
+// (`%u` is its source ID) and posts it. The supervisor never closes a process that has been shown.
+#define GVM_BACKGROUND_SOURCE_SHOWN "com.chou.gmaphud.background.shown.%u"
 #define GVM_BACKGROUND_BOOTSTRAP_CARPLAY "com.chou.gmaphud.background.bootstrap-carplay"
 static inline bool GVMBackgroundDisconnectDue(double now,double disconnectedAt) {
     return disconnectedAt>0 && isfinite(now) && isfinite(disconnectedAt) && now-disconnectedAt>=20;

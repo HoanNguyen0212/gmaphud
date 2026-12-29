@@ -134,6 +134,23 @@ int main(int argc,const char **argv) { @autoreleasepool {
     Require([decoded[@"speed"][@"value"] isEqual:@42] && [decoded[@"speedLimit"][@"value"] isEqual:@50] && [decoded[@"alerts"][0][@"value"] isEqual:@80],@"actual source speeds and alerts delivered together");
     [vm applyMainSpeedLimit:@0 receivedAt:103];
     Require(!GVMVietMapOutput([vm freshSamplesAtUptime:103],@[],103)[@"speedLimit"],@"explicit limit invalidation preserved");
+    // Main-channel current speed fallback (v2.1.7): overlay wins when fresh, main fills gap or stale overlay.
+    VMNavSource *vmFallback=[VMNavSource new];
+    [vmFallback applyMainSpeed:@37.6 receivedAt:100];
+    Require([[vmFallback freshSamplesAtUptime:101][@"speed"][@"value"] isEqual:@38],@"main speed used when overlay speed missing");
+    [vmFallback applyMainSpeed:NSNull.null receivedAt:102];
+    [vmFallback applyMainSpeed:@YES receivedAt:102];
+    [vmFallback applyMainSpeed:@(NAN) receivedAt:102];
+    [vmFallback applyMainSpeed:@(-5) receivedAt:102];
+    [vmFallback applyMainSpeed:@401 receivedAt:102];
+    [vmFallback applyMainSpeed:@99 receivedAt:99];
+    Require([[vmFallback freshSamplesAtUptime:102][@"speed"][@"value"] isEqual:@38],@"invalid and out-of-order main speed rejected without erasing valid sample");
+    [vmFallback applyArguments:@[@{@"speed":@55},@NO] receivedAt:102];
+    Require([[vmFallback freshSamplesAtUptime:103][@"speed"][@"value"] isEqual:@55],@"fresh overlay speed takes precedence over main speed");
+    [vmFallback applyMainSpeed:@61 receivedAt:106];
+    Require([[vmFallback freshSamplesAtUptime:106][@"speed"][@"value"] isEqual:@55],@"fresh overlay speed still wins at age 4s");
+    Require([[vmFallback freshSamplesAtUptime:107][@"speed"][@"value"] isEqual:@61],@"main speed takes over once overlay speed expires at age 5s");
+    Require(![vmFallback freshSamplesAtUptime:111][@"speed"],@"main speed fallback expires at age 5s");
     Require([GVMVietMapOutput(nil,@[],103)[@"alerts"] count]==0,@"empty alert list clears");
 
     words.words[2]=GVMEncodeAlert(@{@"provider":@2,@"kind":@30,@"distance":@200},100); words.words[3]=0; words.words[4]=0;

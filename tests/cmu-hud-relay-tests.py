@@ -497,11 +497,11 @@ int main(void) {
             subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", src, "-o", binp], check=True)
             subprocess.run([binp], check=True)
 
-    def test_version_bumped_to_hud_216(self):
+    def test_version_bumped_to_hud_217(self):
         version = (root / "VERSION").read_text().strip()
         control = (root / "tweak/control").read_text()
-        self.assertEqual(version, "0.2.36~hud2.1.6")
-        self.assertIn("Version: 0.2.36~hud2.1.6\n", control)
+        self.assertEqual(version, "0.2.37~hud2.1.7")
+        self.assertIn("Version: 0.2.37~hud2.1.7\n", control)
 
 
 if __name__ == "__main__":

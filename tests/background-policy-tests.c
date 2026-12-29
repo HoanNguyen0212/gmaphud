@@ -49,6 +49,19 @@ int main(void) {
     assert(!GVMBackgroundAnyHostActive(10,0,0));
     assert(!GVMBackgroundAnyHostActive(10,11000,0));
     assert(!GVMBackgroundAnyHostActive(NAN,10000,10000));
+    // v2.1.7 heartbeat resume, adaptive tick cadence, anti-drain guard, shown guard, locked error.
+    assert(GVMHeartbeatResumed(10,-1) && GVMHeartbeatResumed(10,NAN));
+    assert(GVMHeartbeatResumed(16,10) && !GVMHeartbeatResumed(13,10) && !GVMHeartbeatResumed(15.9,10));
+    assert(GVMBackgroundTickInterval(true)==0.9 && GVMBackgroundTickInterval(false)==4.9);
+    assert(GVMBackgroundShouldRun(true,false,false));
+    assert(GVMBackgroundShouldRun(false,true,false));
+    assert(GVMBackgroundShouldRun(false,false,true));
+    assert(!GVMBackgroundShouldRun(false,false,false));
+    assert(GVMBackgroundProcessShown(42,42));
+    assert(!GVMBackgroundProcessShown(42,43) && !GVMBackgroundProcessShown(0,0) && !GVMBackgroundProcessShown(-1,-1));
+    assert(GVMBackgroundIsLockedError(true,7,false));
+    assert(GVMBackgroundIsLockedError(false,1,true));
+    assert(!GVMBackgroundIsLockedError(true,1,false) && !GVMBackgroundIsLockedError(false,7,false));
     assert(GVMBackgroundMayLaunch(15,15,1));
     assert(!GVMBackgroundMayLaunch(14,15,1));
     assert(!GVMBackgroundMayLaunch(100,15,3));

@@ -75,6 +75,16 @@ int main(int argc,char **argv) { @autoreleasepool {
     Require(GVMRequestSelectedSource() && dispatch_semaphore_wait(semaphore,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC))==0 && calls==1,@"selected source receives refresh request");
     Require(GVMSelectOutputSource(3) && GVMRequestSelectedSource(),@"request switches exclusively to GOFA");
     Require(dispatch_semaphore_wait(semaphore,dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC))!=0,@"unselected VietMap receives no GOFA request");
+    // v2.1.7 event-driven frame & selection notifications.
+    Require([GVMOutputChangedName(1) isEqual:[@GVM_OUTPUT_NAMESPACE stringByAppendingString:@".output.v1.1.changed"]],@"changed notification name scoped by source");
+    __block NSUInteger changedCalls=0, selectionCalls=0;
+    dispatch_semaphore_t changedSem=dispatch_semaphore_create(0);
+    dispatch_semaphore_t selectionSem=dispatch_semaphore_create(0);
+    GVMObserveSourceOutput(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{ __atomic_add_fetch(&changedCalls,1,__ATOMIC_SEQ_CST); dispatch_semaphore_signal(changedSem); });
+    GVMObserveSelection(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{ __atomic_add_fetch(&selectionCalls,1,__ATOMIC_SEQ_CST); dispatch_semaphore_signal(selectionSem); });
+    Require(GVMSelectOutputSource(1) && dispatch_semaphore_wait(selectionSem,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC))==0 && __atomic_load_n(&selectionCalls,__ATOMIC_SEQ_CST)>=1,@"selection change notifies selection observers");
+    Require(dispatch_semaphore_wait(changedSem,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC))==0 && __atomic_load_n(&changedCalls,__ATOMIC_SEQ_CST)>=1,@"selection change notifies output observers");
+    Require(GVMPublishSourceOutput(Output(1,now),now,YES) && dispatch_semaphore_wait(changedSem,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC))==0 && __atomic_load_n(&changedCalls,__ATOMIC_SEQ_CST)>=2,@"committed frame notifies output observers");
     notify_cancel(requestToken); notify_cancel(token);
     CFPreferencesSetAppValue(CFSTR("sourceID"),NULL,CFSTR(GVM_OUTPUT_NAMESPACE));
     CFPreferencesAppSynchronize(CFSTR(GVM_OUTPUT_NAMESPACE));

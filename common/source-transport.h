@@ -10,3 +10,11 @@ BOOL GVMSelectOutputSource(NSUInteger sourceID);
 void GVMRestoreOutputSelection(void);
 NSString *GVMOutputRequestName(NSUInteger sourceID);
 BOOL GVMRequestSelectedSource(void);
+// Posted after each committed frame, so readers refresh at once instead of waiting for their poll.
+NSString *GVMOutputChangedName(NSUInteger sourceID);
+// Calls `handler` on `queue` when any source commits a frame or the selection changes. The
+// registration lasts for the life of the process; call once.
+void GVMObserveSourceOutput(dispatch_queue_t queue, dispatch_block_t handler);
+// Calls `handler` on `queue` when the selection changes. The registration lasts for the life of
+// the process; call once.
+void GVMObserveSelection(dispatch_queue_t queue, dispatch_block_t handler);

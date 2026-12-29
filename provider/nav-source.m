@@ -21,6 +21,10 @@ NSArray *VMNavCopyOverlayArguments(id arguments) {
     NSMutableDictionary *_times;
     NSTimeInterval _lastUpdate;
     BOOL _hasUpdate;
+    id _mainSpeedValue;
+    NSTimeInterval _mainSpeedTime;
+    NSTimeInterval _lastMainSpeedUpdate;
+    BOOL _hasMainSpeedUpdate;
 }
 
 - (instancetype)init {
@@ -53,6 +57,21 @@ NSArray *VMNavCopyOverlayArguments(id arguments) {
     [self applyArguments:@[@{@"speedLimit":value ?: NSNull.null}, @NO] receivedAt:received];
 }
 
+- (void)applyMainSpeed:(id)value receivedAt:(NSTimeInterval)received {
+    // Separate fallback slot for VietMap's vml_main_channel updateCurrentSpeed (km/h).
+    // Reject out-of-order timestamps and never let nil/NSNull/boolean/NaN/out-of-range values
+    // erase a fresh valid overlay speed (or overwrite the overlay speed slot).
+    if (!isfinite(received) || received < 0 || (_hasMainSpeedUpdate && received < _lastMainSpeedUpdate)) return;
+    _hasMainSpeedUpdate = YES;
+    _lastMainSpeedUpdate = received;
+    if (![value isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return;
+    double speed = [value doubleValue];
+    if (!isfinite(speed) || speed < 0 || speed > 400) return;
+    _mainSpeedValue = [value copy];
+    _mainSpeedTime = received;
+}
+
 - (NSDictionary *)payloadAtUptime:(NSTimeInterval)uptime timestamp:(NSTimeInterval)timestamp {
     NSMutableDictionary *payload = [VMNavPayload(nil, INFINITY, timestamp) mutableCopy];
     NSDictionary *samples = [self freshSamplesAtUptime:uptime];
@@ -70,6 +89,11 @@ NSArray *VMNavCopyOverlayArguments(id arguments) {
         NSDictionary *field = VMNavPayload(@{key: _values[key]}, uptime - [_times[key] doubleValue], 0);
         NSString *wireKey = [key isEqualToString:@"speed"] ? @"currentSpeed" : @"speedLimit";
         if (field[wireKey]) samples[key] = @{@"value":field[wireKey], @"receivedAt":_times[key]};
+    }
+    if (!samples[@"speed"] && _mainSpeedValue) {
+        // Fallback to main-channel current speed only when overlay speed is missing or stale.
+        NSDictionary *field = VMNavPayload(@{@"speed": _mainSpeedValue}, uptime - _mainSpeedTime, 0);
+        if (field[@"currentSpeed"]) samples[@"speed"] = @{@"value":field[@"currentSpeed"], @"receivedAt":@(_mainSpeedTime)};
     }
     return [samples copy];
 }
