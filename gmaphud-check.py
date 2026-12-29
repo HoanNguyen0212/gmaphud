@@ -110,6 +110,12 @@ def stop_owned_group(process):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # On Darwin, killpg() can raise EPERM while an owned group exits or is zombie.
+        if process.poll() is None:
+            time.sleep(0.05)
+            if process.poll() is None:
+                raise
     process.wait()
 
 
