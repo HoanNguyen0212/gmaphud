@@ -7,8 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class V217RegressionTests(unittest.TestCase):
     def test_version_and_control_match(self):
-        self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.2.38~hud2.1.8-bgopt1")
-        self.assertIn("Version: 0.2.38~hud2.1.8-bgopt1\n", (ROOT / "tweak/control").read_text())
+        self.assertEqual((ROOT / "VERSION").read_text().strip(), "0.2.38~hud2.1.8-bgopt2")
+        self.assertIn("Version: 0.2.38~hud2.1.8-bgopt2\n", (ROOT / "tweak/control").read_text())
 
     def test_vietmap_main_speed_fallback_contract(self):
         nav_h = (ROOT / "provider/nav-source.h").read_text()

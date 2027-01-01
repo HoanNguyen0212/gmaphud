@@ -10,8 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
-static int heartbeatToken = -1, phoneToken=-1, permissionToken = -1, locationSessionToken=-1, sourceSessionToken=-1, wakeRequestToken=-1;
+static int heartbeatToken = -1, phoneToken=-1, permissionToken = -1, locationSessionToken=-1, sourceSessionToken=-1, wakeRequestToken=-1, carplayStateToken=-1;
 static int shownTokens[4]={-1,-1,-1,-1};
+static BOOL carplayStatePublished;
 static id assertion;
 static id locationUsageContext;
 static pid_t heldPID, googlePID;
@@ -233,15 +234,40 @@ static void ClearLease(void) {
     ReleaseLocationUsage(); Release();
     sessionActive=NO; googlePID=0; attempts=0; nextLaunch=0; nextAssertion=0;
 }
+static void PublishCarPlayState(BOOL connected) {
+    if (carplayStateToken<0) return;
+    if (carplayStatePublished && connected==wasConnected) return;
+    notify_set_state(carplayStateToken, connected ? 1 : 0);
+    notify_post(GVM_CARPLAY_STATE_SIGNAL);
+    carplayStatePublished=YES;
+    Record([NSString stringWithFormat:@"CarPlay state published connected=%d", connected ? 1 : 0]);
+}
 static void CloseManagedProvider(id service,NSString *reason) {
     if (!providerID || managedPID<=0 || !Matches(service,@"pidForApplication:","i",@[@"@"]) ||
         !Matches(service,@"terminateApplication:forReason:andReport:withDescription:","v",@[@"@",@"q",@"B",@"@"])) return;
     pid_t pid=((pid_t (*)(id,SEL,id))objc_msgSend)(service,NSSelectorFromString(@"pidForApplication:"),providerID);
     // Never close a replacement process we did not manage or one currently shown on iPhone/CarPlay.
     if (pid==managedPID && !Shown(managedSource,pid) && !Visible(providerID)) {
-        ((void (*)(id,SEL,id,NSInteger,BOOL,id))objc_msgSend)(service,
-            NSSelectorFromString(@"terminateApplication:forReason:andReport:withDescription:"),providerID,1,NO,reason);
-        Record([NSString stringWithFormat:@"close requested source=%lu pid=%d reason=%@",(unsigned long)managedSource,pid,reason]);
+        NSString *targetBundle=providerID;
+        NSUInteger targetSource=managedSource;
+        if (targetSource==GVMSourceVietMap || [targetBundle isEqualToString:@"vn.vietmap.live"]) {
+            notify_post(GVM_VIETMAP_PREPARE_EXIT_SIGNAL);
+            Record([NSString stringWithFormat:@"prepareExit posted source=%lu pid=%d",(unsigned long)targetSource,pid]);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.15*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+                if (!Matches(service,@"pidForApplication:","i",@[@"@"]) ||
+                    !Matches(service,@"terminateApplication:forReason:andReport:withDescription:","v",@[@"@",@"q",@"B",@"@"])) return;
+                pid_t current=((pid_t (*)(id,SEL,id))objc_msgSend)(service,NSSelectorFromString(@"pidForApplication:"),targetBundle);
+                if (current==pid && !Shown(targetSource,pid) && !Visible(targetBundle)) {
+                    ((void (*)(id,SEL,id,NSInteger,BOOL,id))objc_msgSend)(service,
+                        NSSelectorFromString(@"terminateApplication:forReason:andReport:withDescription:"),targetBundle,1,NO,reason);
+                    Record([NSString stringWithFormat:@"close requested source=%lu pid=%d reason=%@",(unsigned long)targetSource,pid,reason]);
+                }
+            });
+        } else {
+            ((void (*)(id,SEL,id,NSInteger,BOOL,id))objc_msgSend)(service,
+                NSSelectorFromString(@"terminateApplication:forReason:andReport:withDescription:"),targetBundle,1,NO,reason);
+            Record([NSString stringWithFormat:@"close requested source=%lu pid=%d reason=%@",(unsigned long)targetSource,pid,reason]);
+        }
     }
     managedPID=0;
 }
@@ -276,6 +302,7 @@ static void Tick(void) {
     if (connected) {
         GVMCMUWiFiAutoConnectTick();
     }
+    PublishCarPlayState(connected);
     wasConnected=connected;
     BOOL autoExit = BooleanPreference(CFSTR("autoExit"), NO);
     if (!autoExit) { disconnectedAt = 0; exitCompleted = NO; }
@@ -373,6 +400,7 @@ __attribute__((constructor)) static void Start(void) {
         notify_register_check(GVM_BACKGROUND_PERMISSION,&permissionToken);
         notify_register_check(GVM_BACKGROUND_LOCATION_SESSION,&locationSessionToken);
         notify_register_check(GVM_BACKGROUND_LOCATION_SOURCE,&sourceSessionToken);
+        notify_register_check(GVM_CARPLAY_STATE_SIGNAL,&carplayStateToken);
         dispatch_block_t tickNow = ^{ nextTickAt = 0; SafeTick(); };
         notify_register_dispatch("com.chou.gmaphud.autowake.request", &wakeRequestToken, dispatch_get_main_queue(), ^(__unused int token) {
             Record(@"[AutoWake] Wake request signal received, triggering immediate Tick()");

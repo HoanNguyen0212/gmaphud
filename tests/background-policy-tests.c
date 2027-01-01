@@ -143,5 +143,39 @@ int main(void) {
     assert(!GVMVietMapShouldSuppressMapboxGPS(true,true,false,true));
     assert(!GVMVietMapShouldSuppressMapboxGPS(true,true,true,false));
     assert(!GVMVietMapShouldSuppressMapboxGPS(false,false,false,false));
+
+    // v2.1.8-bgopt2 Swift fileprivate/nested/P33/KVO delegate matching & negatives.
+    assert(GVMVietMapIsPrimaryLocationDelegate("NSKVONotifying_VMLocationEngine.LocationEngine"));
+    assert(GVMVietMapIsPrimaryLocationDelegate("NSKVONotifying__TtC16VMLocationEngine14LocationEngine"));
+    assert(GVMVietMapIsPrimaryLocationDelegate("VMLocationEngine.Internal.LocationEngine"));
+    assert(GVMVietMapIsPrimaryLocationDelegate("VMLocationEngine.(LocationEngine in _1234ABCD5678EF90)"));
+    assert(GVMVietMapIsPrimaryLocationDelegate("_TtC16VMLocationEngineP33_1234567890ABCDEF14LocationEngine"));
+    assert(GVMVietMapIsPrimaryLocationDelegate("_TtCC16VMLocationEngine5Outer14LocationEngine"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("NSKVONotifying_VMLocationEngine.LocationEngine2"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("VMLocationEngine.(LocationEngine in _1234)Extra"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("OtherModule.(LocationEngine in _1234)"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("_TtC16VMLocationEngine14LocationEngineExtra"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("NSKVONotifying_MapboxMaps.CLLocationManagerDelegateProxy"));
+
+    assert(GVMVietMapIsMapboxLocationDelegate("NSKVONotifying_MapboxMaps.CLLocationManagerDelegateProxy"));
+    assert(GVMVietMapIsMapboxLocationDelegate("NSKVONotifying__TtC10MapboxMaps30CLLocationManagerDelegateProxy"));
+    assert(GVMVietMapIsMapboxLocationDelegate("MapboxMaps.Internal.CLLocationManagerDelegateProxy"));
+    assert(GVMVietMapIsMapboxLocationDelegate("MapboxMaps.(CLLocationManagerDelegateProxy in _ABCDEF0123456789)"));
+    assert(GVMVietMapIsMapboxLocationDelegate("_TtC10MapboxMapsP33_ABCDEF012345678930CLLocationManagerDelegateProxy"));
+    assert(GVMVietMapIsMapboxLocationDelegate("_TtCC10MapboxMaps8Location30CLLocationManagerDelegateProxy"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("NSKVONotifying_MapboxMaps.CLLocationManagerDelegateProxy2"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("MapboxMaps.(CLLocationManagerDelegateProxy in _ABC)Fake"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("Other.(CLLocationManagerDelegateProxy in _ABC)"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("_TtC10MapboxMaps30CLLocationManagerDelegateProxySub"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("MapboxMaps.FakeCLLocationManagerDelegateProxy"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("NSKVONotifying_VMLocationEngine.LocationEngine"));
+
+    // Fast exit policy truth table & Darwin signal constants.
+    assert(GVMVietMapShouldFastExitOnTerminate(true,true));
+    assert(!GVMVietMapShouldFastExitOnTerminate(false,true));
+    assert(!GVMVietMapShouldFastExitOnTerminate(true,false));
+    assert(!GVMVietMapShouldFastExitOnTerminate(false,false));
+    assert(strcmp(GVM_VIETMAP_PREPARE_EXIT_SIGNAL,"com.hoan.gmaphud.vietmap.prepareExit")==0);
+    assert(strcmp(GVM_CARPLAY_STATE_SIGNAL,"com.hoan.gmaphud.carplay.state")==0);
     puts("background policy tests passed");
 }

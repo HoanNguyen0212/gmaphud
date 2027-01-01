@@ -96,16 +96,74 @@ static inline bool GVMVietMapShouldPauseRender(bool featureEnabled, long appStat
     return featureEnabled && appState == 2 && !anySceneForeground;
 }
 
+#define GVM_VIETMAP_PREPARE_EXIT_SIGNAL "com.hoan.gmaphud.vietmap.prepareExit"
+#define GVM_CARPLAY_STATE_SIGNAL "com.hoan.gmaphud.carplay.state"
+
+static inline bool GVMStringHasPrefix(const char *str, const char *prefix) {
+    if (!str || !prefix) return false;
+    size_t plen = strlen(prefix);
+    return strncmp(str, prefix, plen) == 0;
+}
+
+static inline bool GVMStringHasSuffix(const char *str, const char *suffix) {
+    if (!str || !suffix) return false;
+    size_t slen = strlen(str);
+    size_t suflen = strlen(suffix);
+    if (suflen > slen) return false;
+    return strcmp(str + (slen - suflen), suffix) == 0;
+}
+
+static inline const char *GVMStripKVOPrefix(const char *className) {
+    if (!className) return NULL;
+    const char *kvo = "NSKVONotifying_";
+    if (GVMStringHasPrefix(className, kvo)) return className + strlen(kvo);
+    return className;
+}
+
 static inline bool GVMVietMapIsPrimaryLocationDelegate(const char *className) {
-    if (!className) return false;
-    return strcmp(className, "VMLocationEngine.LocationEngine") == 0 ||
-        strcmp(className, "_TtC16VMLocationEngine14LocationEngine") == 0;
+    const char *s = GVMStripKVOPrefix(className);
+    if (!s || !*s) return false;
+    if (strcmp(s, "VMLocationEngine.LocationEngine") == 0 ||
+        strcmp(s, "_TtC16VMLocationEngine14LocationEngine") == 0) {
+        return true;
+    }
+    if (GVMStringHasPrefix(s, "VMLocationEngine.") &&
+        GVMStringHasSuffix(s, ".LocationEngine")) {
+        return true;
+    }
+    if (GVMStringHasPrefix(s, "VMLocationEngine.(LocationEngine in _") &&
+        GVMStringHasSuffix(s, ")")) {
+        return true;
+    }
+    if ((GVMStringHasPrefix(s, "_TtC16VMLocationEngine") ||
+         GVMStringHasPrefix(s, "_TtCC16VMLocationEngine")) &&
+        GVMStringHasSuffix(s, "14LocationEngine")) {
+        return true;
+    }
+    return false;
 }
 
 static inline bool GVMVietMapIsMapboxLocationDelegate(const char *className) {
-    if (!className) return false;
-    return strcmp(className, "MapboxMaps.CLLocationManagerDelegateProxy") == 0 ||
-        strcmp(className, "_TtC10MapboxMaps30CLLocationManagerDelegateProxy") == 0;
+    const char *s = GVMStripKVOPrefix(className);
+    if (!s || !*s) return false;
+    if (strcmp(s, "MapboxMaps.CLLocationManagerDelegateProxy") == 0 ||
+        strcmp(s, "_TtC10MapboxMaps30CLLocationManagerDelegateProxy") == 0) {
+        return true;
+    }
+    if (GVMStringHasPrefix(s, "MapboxMaps.") &&
+        GVMStringHasSuffix(s, ".CLLocationManagerDelegateProxy")) {
+        return true;
+    }
+    if (GVMStringHasPrefix(s, "MapboxMaps.(CLLocationManagerDelegateProxy in _") &&
+        GVMStringHasSuffix(s, ")")) {
+        return true;
+    }
+    if ((GVMStringHasPrefix(s, "_TtC10MapboxMaps") ||
+         GVMStringHasPrefix(s, "_TtCC10MapboxMaps")) &&
+        GVMStringHasSuffix(s, "30CLLocationManagerDelegateProxy")) {
+        return true;
+    }
+    return false;
 }
 
 static inline bool GVMVietMapIsMapboxMetalViewClass(const char *className) {
@@ -128,4 +186,8 @@ static inline bool GVMVietMapShouldAllowLocationLease(bool filterMapboxGPS, bool
 
 static inline bool GVMVietMapShouldSuppressMapboxGPS(bool filterMapboxGPS, bool headlessBackground, bool isMapbox, bool primaryObserved) {
     return filterMapboxGPS && headlessBackground && isMapbox && primaryObserved;
+}
+
+static inline bool GVMVietMapShouldFastExitOnTerminate(bool featureEnabled, bool isHeadlessBackground) {
+    return featureEnabled && isHeadlessBackground;
 }

@@ -6,13 +6,18 @@
 #import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <substrate.h>
+#include <notify.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static NSString *const kVietMapBundleID = @"vn.vietmap.live";
 static CFStringRef const kPrefsDomain = CFSTR("com.chou.gmaphud");
 static CFStringRef const kPrefPauseMapRender = CFSTR("bgPauseMapRender");
 static CFStringRef const kPrefFilterMapboxGPS = CFSTR("bgFilterMapboxGPS");
+static CFStringRef const kPrefFastExitOnTerminate = CFSTR("bgFastExitOnTerminate");
 static const NSTimeInterval kPrefsRefreshInterval = 3.0;
 
 @interface GVMTrackedDisplayLinkState : NSObject
@@ -39,27 +44,39 @@ static NSMutableSet<NSString *> *g_hookedDisplayLinkTargets;
 static _Atomic bool g_isVietMap = false;
 static _Atomic bool g_pauseRenderEnabled = true;
 static _Atomic bool g_filterMapboxGPSEnabled = true;
+static _Atomic bool g_fastExitEnabled = true;
+static _Atomic bool g_prepareExitRequested = false;
+static _Atomic bool g_fastExitArmed = false;
+static _Atomic bool g_fastExitCleanupDone = false;
+static _Atomic bool g_atexitRegistered = false;
 static _Atomic bool g_headlessEvaluated = false;
 static _Atomic long g_appState = 0;
 static _Atomic bool g_anySceneForeground = true;
 static _Atomic bool g_imageRefreshQueued = false;
 static _Atomic bool g_allHooksInstalled = false;
+static int g_prepareExitToken = -1;
+static void (*g_exitCleanupHandlers[4])(void);
+static _Atomic int g_exitCleanupHandlerCount = 0;
 
 static double g_prefsNextRefresh = -1.0;
 static BOOL g_hasLoggedState = NO;
 static BOOL g_lastLoggedPaused = NO;
 static BOOL g_lastLoggedEnabled = YES;
+static NSUInteger g_lastLoggedDisplayLinks = 0;
+static NSUInteger g_lastLoggedMetalViews = 0;
 
 static BOOL g_dlClassHooked = NO;
 static BOOL g_dlPauseHooked = NO;
 static BOOL g_dlTargetHooked = NO;
 static BOOL g_mtkPauseHooked = NO;
 static BOOL g_mtkMoveHooked = NO;
+static BOOL g_uiAppTerminateHooked = NO;
 
 static id (*origDisplayLinkWithTarget)(id, SEL, id, SEL) = NULL;
 static void (*origDisplayLinkSetPaused)(id, SEL, BOOL) = NULL;
 static void (*origMTKViewSetPaused)(id, SEL, BOOL) = NULL;
 static void (*origMTKViewDidMoveToWindow)(id, SEL) = NULL;
+static void (*origUIAppTerminateWithStatus)(id, SEL, int) = NULL;
 
 static void EnsureContainers(void) {
     static dispatch_once_t onceToken;
@@ -118,8 +135,10 @@ static void RefreshPreferences(BOOL force) {
     CFPreferencesAppSynchronize(kPrefsDomain);
     BOOL pauseEnabled = ReadBoolPreference(kPrefPauseMapRender, YES);
     BOOL filterEnabled = ReadBoolPreference(kPrefFilterMapboxGPS, YES);
+    BOOL fastExitEnabled = ReadBoolPreference(kPrefFastExitOnTerminate, YES);
     atomic_store(&g_pauseRenderEnabled, pauseEnabled ? true : false);
     atomic_store(&g_filterMapboxGPSEnabled, filterEnabled ? true : false);
+    atomic_store(&g_fastExitEnabled, fastExitEnabled ? true : false);
 }
 
 static BOOL IsBoolTypeEncoding(const char *typeEncoding) {
@@ -353,6 +372,11 @@ static void InstallDisplayLinkTargetHook(Class targetCls, NSString *className) {
     }
 }
 
+static void PerformFastExitCleanup(void);
+static BOOL ShouldTriggerFastExitNow(void);
+static void HookedUIAppTerminateWithStatus(id self, SEL _cmd, int status);
+static void GVMVietMapAtExitHandler(void);
+
 static void InstallHooksIfNeeded(void) {
     if (!atomic_load(&g_isVietMap) || !NSThread.isMainThread) return;
     EnsureContainers();
@@ -407,7 +431,17 @@ static void InstallHooksIfNeeded(void) {
         }
     }
 
-    if (g_dlClassHooked && g_dlPauseHooked && g_dlTargetHooked && g_mtkPauseHooked && g_mtkMoveHooked) {
+    if (!g_uiAppTerminateHooked) {
+        SEL termSel = NSSelectorFromString(@"_terminateWithStatus:");
+        Method termMethod = class_getInstanceMethod(UIApplication.class, termSel);
+        if (VerifyMethodSignature(termMethod, 3, "v", "i", NULL)) {
+            MSHookMessageEx(UIApplication.class, termSel, (IMP)HookedUIAppTerminateWithStatus, (IMP *)&origUIAppTerminateWithStatus);
+            g_uiAppTerminateHooked = YES;
+            RecordBG(@"bg-fast-exit hook installed on UIApplication._terminateWithStatus:");
+        }
+    }
+
+    if (g_dlClassHooked && g_dlPauseHooked && g_dlTargetHooked && g_mtkPauseHooked && g_mtkMoveHooked && g_uiAppTerminateHooked) {
         atomic_store(&g_allHooksInstalled, true);
     }
 }
@@ -455,6 +489,8 @@ static void ReconcileTrackedObjects(BOOL shouldPause, long appState, BOOL anyFG,
         g_hasLoggedState = YES;
         g_lastLoggedPaused = shouldPause;
         g_lastLoggedEnabled = enabled;
+        g_lastLoggedDisplayLinks = displayLinks.count;
+        g_lastLoggedMetalViews = metalViews.count;
         RecordBG([NSString stringWithFormat:@"bg-render paused=%d displayLinks=%lu metalViews=%lu app=%ld fgScenes=%d enabled=%d",
             shouldPause ? 1 : 0,
             (unsigned long)displayLinks.count,
@@ -462,6 +498,13 @@ static void ReconcileTrackedObjects(BOOL shouldPause, long appState, BOOL anyFG,
             appState,
             anyFG ? 1 : 0,
             enabled ? 1 : 0]);
+    } else if (shouldPause && g_hasLoggedState &&
+        (displayLinks.count != g_lastLoggedDisplayLinks || metalViews.count != g_lastLoggedMetalViews)) {
+        g_lastLoggedDisplayLinks = displayLinks.count;
+        g_lastLoggedMetalViews = metalViews.count;
+        RecordBG([NSString stringWithFormat:@"bg-render captured displayLinks=%lu metalViews=%lu paused=1",
+            (unsigned long)displayLinks.count,
+            (unsigned long)metalViews.count]);
     }
 }
 
@@ -476,6 +519,79 @@ BOOL GVMVietMapIsHeadlessBackground(void) {
 BOOL GVMVietMapBGFilterMapboxGPSEnabled(void) {
     if (!atomic_load(&g_isVietMap)) return YES;
     return atomic_load(&g_filterMapboxGPSEnabled) ? YES : NO;
+}
+
+BOOL GVMVietMapBGFastExitOnTerminateEnabled(void) {
+    if (!atomic_load(&g_isVietMap)) return YES;
+    return atomic_load(&g_fastExitEnabled) ? YES : NO;
+}
+
+void GVMVietMapRegisterExitCleanupHandler(void (*handler)(void)) {
+    if (!handler) return;
+    EnsureContainers();
+    @synchronized(g_stateLock) {
+        int count = atomic_load(&g_exitCleanupHandlerCount);
+        for (int i = 0; i < count; i++) {
+            if (g_exitCleanupHandlers[i] == handler) return;
+        }
+        if (count < 4) {
+            g_exitCleanupHandlers[count] = handler;
+            atomic_store(&g_exitCleanupHandlerCount, count + 1);
+        }
+    }
+}
+
+static void PerformFastExitCleanup(void) {
+    if (atomic_exchange(&g_fastExitCleanupDone, true)) return;
+    if (NSThread.isMainThread) {
+        ReconcileTrackedObjects(YES, atomic_load(&g_appState), atomic_load(&g_anySceneForeground), YES);
+        int count = atomic_load(&g_exitCleanupHandlerCount);
+        for (int i = 0; i < count; i++) {
+            void (*fn)(void) = g_exitCleanupHandlers[i];
+            if (fn) fn();
+        }
+    }
+    @try {
+        [NSUserDefaults.standardUserDefaults synchronize];
+    } @catch (__unused NSException *exception) {}
+    fflush(stdout);
+    fflush(stderr);
+}
+
+static BOOL ShouldTriggerFastExitNow(void) {
+    return GVMVietMapShouldFastExitOnTerminate(
+        GVMVietMapBGFastExitOnTerminateEnabled(),
+        GVMVietMapIsHeadlessBackground()
+    ) ? YES : NO;
+}
+
+static void HookedUIAppTerminateWithStatus(id self, SEL _cmd, int status) {
+    RefreshPreferences(YES);
+    if (NSThread.isMainThread) {
+        EvaluateHeadlessBackground(NULL, NULL);
+    }
+    if (ShouldTriggerFastExitNow()) {
+        atomic_store(&g_fastExitArmed, true);
+        RecordBG([NSString stringWithFormat:@"bg-fast-exit triggered app=%ld status=%d prepared=%d",
+            (long)atomic_load(&g_appState),
+            status,
+            atomic_load(&g_prepareExitRequested) ? 1 : 0]);
+        PerformFastExitCleanup();
+        _exit(0);
+    }
+    if (origUIAppTerminateWithStatus) {
+        origUIAppTerminateWithStatus(self, _cmd, status);
+    }
+}
+
+// Secondary LIFO safety net if any path enters exit()/__cxa_finalize while armed.
+// Note: Runner-2027-01-01-201517.ips and 191202.ips prove the 0x8BADF00D hang occurs earlier
+// inside UIApplication._terminateWithStatus: -> UIApplicationWillTerminateNotification ->
+// MapboxCommon CleanupManager::cleanup(), so HookedUIAppTerminateWithStatus is the primary fix.
+static void GVMVietMapAtExitHandler(void) {
+    if (atomic_load(&g_fastExitArmed) && atomic_load(&g_fastExitEnabled)) {
+        _exit(0);
+    }
 }
 
 void GVMVietMapRefreshBackgroundRender(void) {
@@ -496,10 +612,35 @@ __attribute__((constructor)) static void InitializeVietMapBGRender(void) {
     atomic_store(&g_isVietMap, true);
     EnsureContainers();
     RefreshPreferences(YES);
+    if (!atomic_exchange(&g_atexitRegistered, true)) {
+        atexit(GVMVietMapAtExitHandler);
+    }
     _dyld_register_func_for_add_image(BGImageLoaded);
     dispatch_async(dispatch_get_main_queue(), ^{
         InstallHooksIfNeeded();
         GVMVietMapRefreshBackgroundRender();
+
+        notify_register_dispatch(GVM_VIETMAP_PREPARE_EXIT_SIGNAL, &g_prepareExitToken, dispatch_get_main_queue(), ^(__unused int token) {
+            RefreshPreferences(YES);
+            EvaluateHeadlessBackground(NULL, NULL);
+            if (!GVMVietMapBGFastExitOnTerminateEnabled() || !GVMVietMapIsHeadlessBackground()) {
+                return;
+            }
+            atomic_store(&g_prepareExitRequested, true);
+            atomic_store(&g_fastExitArmed, true);
+            RecordBG([NSString stringWithFormat:@"bg-fast-exit prepareExit received app=%ld", (long)atomic_load(&g_appState)]);
+            PerformFastExitCleanup();
+        });
+
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillTerminateNotification object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) {
+                RefreshPreferences(YES);
+                if (ShouldTriggerFastExitNow()) {
+                    atomic_store(&g_fastExitArmed, true);
+                    RecordBG([NSString stringWithFormat:@"bg-fast-exit willTerminate armed app=%ld", (long)atomic_load(&g_appState)]);
+                    PerformFastExitCleanup();
+                }
+            }];
 
         NSArray<NSNotificationName> *fgNotifications = @[
             UIApplicationWillEnterForegroundNotification,
@@ -519,6 +660,9 @@ __attribute__((constructor)) static void InitializeVietMapBGRender(void) {
             [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(__unused NSNotification *note) {
                     RefreshPreferences(YES);
+                    atomic_store(&g_prepareExitRequested, false);
+                    atomic_store(&g_fastExitArmed, false);
+                    atomic_store(&g_fastExitCleanupDone, false);
                     atomic_store(&g_anySceneForeground, true);
                     long appState = UIApplication.sharedApplication ? (long)UIApplication.sharedApplication.applicationState : 0;
                     BOOL enabled = atomic_load(&g_pauseRenderEnabled) ? YES : NO;

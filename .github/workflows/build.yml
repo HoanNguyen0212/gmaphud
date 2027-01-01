@@ -2,7 +2,7 @@ name: Build GMapHUD Tweak (iOS 15.8 Dopamine + TPMS)
 
 on:
   push:
-    branches: [ main, dev, v0.2.3-mazda-hud, hoan/v0.2.37-hud2.1.7, hoan/v0.2.38-hud2.1.8-bgopt1 ]
+    branches: [ main, dev, v0.2.3-mazda-hud, hoan/v0.2.37-hud2.1.7, hoan/v0.2.38-hud2.1.8-bgopt1, hoan/v0.2.38-hud2.1.8-bgopt2 ]
   workflow_dispatch:
 
 jobs:
