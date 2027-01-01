@@ -1,6 +1,10 @@
 #import "background-location.h"
 #import "background-policy.h"
 #import "source-transport.h"
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+#import "vietmap-bg-render.h"
+#include <stdatomic.h>
+#endif
 #import <UIKit/UIKit.h>
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
@@ -15,6 +19,11 @@
 // Requested values may be written by an off-main setter while main applies the lease.
 @property(atomic) BOOL requestedBackground, requestedPause, requestedIndicator;
 @property(nonatomic) BOOL running, forcedRunning, sourceGPS;
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+@property(nonatomic) BOOL mapboxGPS;
+@property(atomic) BOOL mapboxSuppressed;
+@property(nonatomic) NSUInteger mapboxSuppressedCount;
+#endif
 #if GVM_GOFA_SOURCE
 @property(atomic) CLLocationDistance requestedDistance;
 @property(atomic) BOOL distanceApplied;
@@ -51,6 +60,9 @@ static void (*originalBackground)(id,SEL,BOOL), (*originalPause)(id,SEL,BOOL), (
 static void (*originalDelegate)(id,SEL,id);
 #if GVM_GOFA_SOURCE
 static void (*originalDistance)(id,SEL,CLLocationDistance);
+#endif
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+static _Atomic bool primaryDelegateObserved=false;
 #endif
 
 static void Record(NSString *message) {
@@ -157,10 +169,42 @@ static BOOL Active(CLLocationManager *manager) {
         GVMBackgroundPermissionAllowed(NSProcessInfo.processInfo.systemUptime,state) &&
         GVMBackgroundLocationAuthorized(manager.authorizationStatus) && CLLocationManager.locationServicesEnabled;
 }
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+static void ApplyMapboxSuppression(GVMLocationSession *session,BOOL suppress) {
+    CLLocationManager *manager=session.manager;
+    if (!manager || session.mapboxSuppressed==suppress) return;
+    BOOL wasLeased=session.applied;
+    // Commit before setters so off-main hooks settle on the new suppression state.
+    session.mapboxSuppressed=suppress;
+    if (suppress) {
+        session.applied=NO;
+        if (wasLeased) originalIndicator(manager,@selector(setShowsBackgroundLocationIndicator:),session.requestedIndicator);
+        originalBackground(manager,@selector(setAllowsBackgroundLocationUpdates:),NO);
+        originalPause(manager,@selector(setPausesLocationUpdatesAutomatically:),YES);
+        Record(@"mapbox GPS suppressed in headless background");
+    } else {
+        NSUInteger dropped=0;
+        @synchronized(session) {
+            dropped=session.mapboxSuppressedCount;
+            session.mapboxSuppressedCount=0;
+        }
+        BOOL leased=session.applied;
+        originalBackground(manager,@selector(setAllowsBackgroundLocationUpdates:),leased ? YES : session.requestedBackground);
+        originalPause(manager,@selector(setPausesLocationUpdatesAutomatically:),leased ? NO : session.requestedPause);
+        Record([NSString stringWithFormat:@"mapbox GPS restored suppressed=%lu",(unsigned long)dropped]);
+    }
+}
+#endif
 static void Apply(GVMLocationSession *session,BOOL active) {
     CLLocationManager *manager=session.manager;
     active=active && (session.running || session.forcedRunning);
     if (!manager) return;
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+    if (session.mapboxSuppressed) {
+        session.applied=NO;
+        return;
+    }
+#endif
 #if GVM_GOFA_SOURCE
     BOOL continuous=active && session.sourceGPS;
     if (session.distanceApplied!=continuous) {
@@ -180,6 +224,9 @@ static void Apply(GVMLocationSession *session,BOOL active) {
 }
 void GVMRefreshLocationSession(void) {
     if (!NSThread.isMainThread) return;
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+    GVMVietMapRefreshBackgroundRender();
+#endif
 #if GVM_WAZE_SOURCE
     if (GVMWazeNavigationInitializing()) return;
     for (CLLocationManager *candidate in managers.allObjects) {
@@ -199,6 +246,20 @@ void GVMRefreshLocationSession(void) {
     for (CLLocationManager *manager in managers.allObjects) {
         GVMLocationSession *session=Session(manager);
         BOOL active=Active(manager);
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+        BOOL filterEnabled=GVMVietMapBGFilterMapboxGPSEnabled();
+        BOOL headlessBg=GVMVietMapIsHeadlessBackground();
+        BOOL primarySeen=atomic_load(&primaryDelegateObserved) ? YES : NO;
+        active=active && GVMVietMapShouldAllowLocationLease(filterEnabled,session.sourceGPS,session.mapboxGPS,primarySeen);
+        BOOL suppress=session.mapboxGPS && GVMVietMapShouldSuppressMapboxGPS(filterEnabled,headlessBg,YES,primarySeen);
+        if (suppress) {
+            active=NO;
+            ApplyMapboxSuppression(session,YES);
+        } else if (session.mapboxSuppressed) {
+            ApplyMapboxSuppression(session,NO);
+        }
+#endif
+#if GVM_GOFA_SOURCE || GVM_WAZE_SOURCE
         // A native cold background launch may construct its GPS delegate without starting
         // updates. The explicit wake lease owns only this measured source GPS manager.
         if (active && session.sourceGPS && !session.running && !session.forcedRunning) {
@@ -220,6 +281,7 @@ void GVMRefreshLocationSession(void) {
             }
             Record(@"wake-owned source GPS released");
         }
+#endif
         active=active && (session.running || session.forcedRunning);
         desired=desired || active;
         Apply(session,active);
@@ -238,8 +300,27 @@ static void ObserveDelegate(id delegate) {
     NSMethodSignature *signature=[NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
     if (signature.numberOfArguments!=4 || strcmp(signature.methodReturnType,"v") ||
         strcmp([signature getArgumentTypeAtIndex:2],"@") || strcmp([signature getArgumentTypeAtIndex:3],"@")) return;
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+    BOOL isMapboxDelegate=GVMVietMapIsMapboxLocationDelegate(name.UTF8String);
+    if (GVMVietMapIsPrimaryLocationDelegate(name.UTF8String)) atomic_store(&primaryDelegateObserved,true);
+#endif
     __block void (*original)(id,SEL,id,id);
     IMP wrapper=imp_implementationWithBlock(^(id self,CLLocationManager *manager,NSArray *locations) {
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+        if (isMapboxDelegate && GVMVietMapShouldSuppressMapboxGPS(
+                GVMVietMapBGFilterMapboxGPSEnabled(),
+                GVMVietMapIsHeadlessBackground(),
+                true,
+                atomic_load(&primaryDelegateObserved))) {
+            GVMLocationSession *session=objc_getAssociatedObject(manager,sessionKey);
+            if (session) {
+                @synchronized(session) {
+                    session.mapboxSuppressedCount++;
+                }
+            }
+            return;
+        }
+#endif
         // Forward original GPS objects unchanged; only callback age/count are logged.
         CLLocation *location=locations.lastObject;
         if ([location isKindOfClass:CLLocation.class]) {
@@ -277,6 +358,7 @@ static void SetDelegate(CLLocationManager *manager,SEL selector,id delegate) {
 #endif
 #if GVM_GOFA_SOURCE
         BOOL primary=[name isEqual:@"GOFA.GofaLocationManager"];
+        Session(current).sourceGPS=primary;
 #elif GVM_WAZE_SOURCE
         // Waze also creates a significant-change manager; it is not navigation GPS.
         Ivar original=class_getInstanceVariable(object_getClass(current),"_originalDelegate");
@@ -284,10 +366,17 @@ static void SetDelegate(CLLocationManager *manager,SEL selector,id delegate) {
         NSString *receiverName=receiver ? NSStringFromClass(object_getClass(receiver)) : @"";
         BOOL primary=[name isEqual:@"WazeLocationManager"] &&
             ([receiverName isEqual:@"LocationManagerRecorder"] || [receiverName isEqual:@"LocationController"]);
-#else
-        BOOL primary=NO;
-#endif
         Session(current).sourceGPS=primary;
+#else
+        id currentDelegate=current.delegate;
+        const char *nameUTF8=currentDelegate ? class_getName(object_getClass(currentDelegate)) : NULL;
+        BOOL primary=GVMVietMapIsPrimaryLocationDelegate(nameUTF8);
+        BOOL isMapbox=GVMVietMapIsMapboxLocationDelegate(nameUTF8);
+        if (primary) atomic_store(&primaryDelegateObserved,true);
+        GVMLocationSession *session=Session(current);
+        session.sourceGPS=primary;
+        session.mapboxGPS=isMapbox;
+#endif
         GVMRefreshLocationSession();
     });
 }
@@ -335,15 +424,29 @@ static void Background(CLLocationManager *manager,SEL selector,BOOL value) {
     GVMLocationSession *session=Session(manager);
     session.requestedBackground=value;
     BOOL leased=session.applied;
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+    BOOL suppressed=session.mapboxSuppressed;
+    originalBackground(manager,selector,suppressed ? NO : (leased ? YES : value));
+    if (session && (session.applied!=leased || session.mapboxSuppressed!=suppressed))
+        originalBackground(manager,selector,session.mapboxSuppressed ? NO : (session.applied ? YES : session.requestedBackground));
+#else
     originalBackground(manager,selector,leased ? YES : value);
     if (session && session.applied!=leased) originalBackground(manager,selector,session.applied ? YES : session.requestedBackground);
+#endif
 }
 static void Pause(CLLocationManager *manager,SEL selector,BOOL value) {
     GVMLocationSession *session=Session(manager);
     session.requestedPause=value;
     BOOL leased=session.applied;
+#if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
+    BOOL suppressed=session.mapboxSuppressed;
+    originalPause(manager,selector,suppressed ? YES : (leased ? NO : value));
+    if (session && (session.applied!=leased || session.mapboxSuppressed!=suppressed))
+        originalPause(manager,selector,session.mapboxSuppressed ? YES : (session.applied ? NO : session.requestedPause));
+#else
     originalPause(manager,selector,leased ? NO : value);
     if (session && session.applied!=leased) originalPause(manager,selector,session.applied ? NO : session.requestedPause);
+#endif
 }
 static void Indicator(CLLocationManager *manager,SEL selector,BOOL value) {
     GVMLocationSession *session=Session(manager);

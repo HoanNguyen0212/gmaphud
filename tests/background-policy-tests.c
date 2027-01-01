@@ -87,5 +87,61 @@ int main(void) {
     assert(!GVMBackgroundGPSRetryDue(30,NAN,1,false));
     assert(!GVMBackgroundGPSRetryDue(30,0,1,false));
     assert(!GVMBackgroundGPSRetryDue(30,30,0,false));
+    // v2.1.8-bgopt1 VietMap Live headless-background optimization policy helpers.
+    assert(GVMVietMapShouldPauseRender(true,2,false));
+    assert(!GVMVietMapShouldPauseRender(false,2,false));
+    assert(!GVMVietMapShouldPauseRender(true,2,true));
+    assert(!GVMVietMapShouldPauseRender(true,0,false));
+    assert(!GVMVietMapShouldPauseRender(true,1,false));
+    assert(!GVMVietMapShouldPauseRender(true,3,false));
+    assert(!GVMVietMapShouldPauseRender(true,-1,false));
+
+    assert(GVMVietMapIsPrimaryLocationDelegate("VMLocationEngine.LocationEngine"));
+    assert(GVMVietMapIsPrimaryLocationDelegate("_TtC16VMLocationEngine14LocationEngine"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate(NULL));
+    assert(!GVMVietMapIsPrimaryLocationDelegate(""));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("VMLocationEngine.LocationEngine2"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("MapboxMaps.CLLocationManagerDelegateProxy"));
+    assert(!GVMVietMapIsPrimaryLocationDelegate("Prefix.VMLocationEngine.LocationEngine"));
+
+    assert(GVMVietMapIsMapboxLocationDelegate("MapboxMaps.CLLocationManagerDelegateProxy"));
+    assert(GVMVietMapIsMapboxLocationDelegate("_TtC10MapboxMaps30CLLocationManagerDelegateProxy"));
+    assert(!GVMVietMapIsMapboxLocationDelegate(NULL));
+    assert(!GVMVietMapIsMapboxLocationDelegate(""));
+    assert(!GVMVietMapIsMapboxLocationDelegate("VMLocationEngine.LocationEngine"));
+    assert(!GVMVietMapIsMapboxLocationDelegate("MapboxMaps.CLLocationManagerDelegateProxySub"));
+
+    assert(GVMVietMapIsMapboxMetalViewClass("_TtC10MapboxMaps9MetalView"));
+    assert(GVMVietMapIsMapboxMetalViewClass("MapboxMaps.MetalView"));
+    assert(!GVMVietMapIsMapboxMetalViewClass(NULL));
+    assert(!GVMVietMapIsMapboxMetalViewClass(""));
+    assert(!GVMVietMapIsMapboxMetalViewClass("MTKView"));
+    assert(!GVMVietMapIsMapboxMetalViewClass("FlutterMetalLayer"));
+    assert(!GVMVietMapIsMapboxMetalViewClass("MapboxMaps.MetalView2"));
+
+    assert(GVMVietMapIsMapboxDisplayLinkTargetClass("_TtC10MapboxMaps27ForwardingDisplayLinkTarget"));
+    assert(GVMVietMapIsMapboxDisplayLinkTargetClass("MapboxMaps.ForwardingDisplayLinkTarget"));
+    assert(!GVMVietMapIsMapboxDisplayLinkTargetClass(NULL));
+    assert(!GVMVietMapIsMapboxDisplayLinkTargetClass(""));
+    assert(!GVMVietMapIsMapboxDisplayLinkTargetClass("CADisplayLink"));
+    assert(!GVMVietMapIsMapboxDisplayLinkTargetClass("MapboxMaps.ForwardingDisplayLinkTarget2"));
+
+    // Location lease gating: always allow primary; block Mapbox only when filter on + primary observed.
+    assert(GVMVietMapShouldAllowLocationLease(true,true,false,false));
+    assert(GVMVietMapShouldAllowLocationLease(true,true,false,true));
+    assert(GVMVietMapShouldAllowLocationLease(true,true,true,true));
+    assert(!GVMVietMapShouldAllowLocationLease(true,false,true,true));
+    assert(GVMVietMapShouldAllowLocationLease(true,false,true,false));
+    assert(GVMVietMapShouldAllowLocationLease(false,false,true,true));
+    assert(GVMVietMapShouldAllowLocationLease(true,false,false,true));
+    assert(GVMVietMapShouldAllowLocationLease(false,false,false,false));
+
+    // Mapbox GPS suppression: requires all 4 conditions.
+    assert(GVMVietMapShouldSuppressMapboxGPS(true,true,true,true));
+    assert(!GVMVietMapShouldSuppressMapboxGPS(false,true,true,true));
+    assert(!GVMVietMapShouldSuppressMapboxGPS(true,false,true,true));
+    assert(!GVMVietMapShouldSuppressMapboxGPS(true,true,false,true));
+    assert(!GVMVietMapShouldSuppressMapboxGPS(true,true,true,false));
+    assert(!GVMVietMapShouldSuppressMapboxGPS(false,false,false,false));
     puts("background policy tests passed");
 }

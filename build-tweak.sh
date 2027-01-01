@@ -26,6 +26,7 @@ cp "$source_dir"/common/placement-state.[mh] "$source_dir"/common/guidance-state
 cp "$source_dir/provider/vietmap-source.x" "$build_dir/vietmap-source.x"
 cp "$source_dir"/provider/vietmap-road-probe.h "$source_dir"/provider/hud-current-road.h "$build_dir/"
 cp "$source_dir/provider/"background-location.[mh] "$build_dir/"
+cp "$source_dir/provider/"vietmap-bg-render.[mh] "$build_dir/"
 cp "$source_dir/provider/"nav-source.[mh] "$source_dir/provider/"nav-payload.[mh] "$source_dir/provider/"vietmap-alert-assets.[mh] "$build_dir/"
 notice_dir="$build_dir/layout/usr/share/doc/com.chou.googlemaps.vietmap"
 mkdir -p "$notice_dir"

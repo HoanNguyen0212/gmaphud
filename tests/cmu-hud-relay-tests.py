@@ -500,8 +500,8 @@ int main(void) {
     def test_version_bumped_to_hud_217(self):
         version = (root / "VERSION").read_text().strip()
         control = (root / "tweak/control").read_text()
-        self.assertEqual(version, "0.2.37~hud2.1.7")
-        self.assertIn("Version: 0.2.37~hud2.1.7\n", control)
+        self.assertEqual(version, "0.2.38~hud2.1.8-bgopt1")
+        self.assertIn("Version: 0.2.38~hud2.1.8-bgopt1\n", control)
 
 
 if __name__ == "__main__":

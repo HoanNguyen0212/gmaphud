@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #define GVM_BACKGROUND_SIGNAL "com.chou.gmaphud.background.carplay"
 #define GVM_BACKGROUND_PHONE_SIGNAL "com.chou.gmaphud.background.phone"
 static inline bool GVMBackgroundActive(double now, uint64_t heartbeat) {
@@ -87,4 +88,44 @@ static inline bool GVMBackgroundExitHolds(bool autoExit, bool connected, bool ph
 // Cold GPS recovery is bounded and ends once a genuinely fresh sample arrives.
 static inline bool GVMBackgroundGPSRetryDue(double now, double next, unsigned attempts, bool confirmed) {
     return !confirmed && isfinite(now) && isfinite(next) && next>0 && now>=next && attempts>0 && attempts<3;
+}
+
+// VietMap Live headless-background optimization policy helpers.
+// appState == 2 matches UIApplicationStateBackground.
+static inline bool GVMVietMapShouldPauseRender(bool featureEnabled, long appState, bool anySceneForeground) {
+    return featureEnabled && appState == 2 && !anySceneForeground;
+}
+
+static inline bool GVMVietMapIsPrimaryLocationDelegate(const char *className) {
+    if (!className) return false;
+    return strcmp(className, "VMLocationEngine.LocationEngine") == 0 ||
+        strcmp(className, "_TtC16VMLocationEngine14LocationEngine") == 0;
+}
+
+static inline bool GVMVietMapIsMapboxLocationDelegate(const char *className) {
+    if (!className) return false;
+    return strcmp(className, "MapboxMaps.CLLocationManagerDelegateProxy") == 0 ||
+        strcmp(className, "_TtC10MapboxMaps30CLLocationManagerDelegateProxy") == 0;
+}
+
+static inline bool GVMVietMapIsMapboxMetalViewClass(const char *className) {
+    if (!className) return false;
+    return strcmp(className, "_TtC10MapboxMaps9MetalView") == 0 ||
+        strcmp(className, "MapboxMaps.MetalView") == 0;
+}
+
+static inline bool GVMVietMapIsMapboxDisplayLinkTargetClass(const char *className) {
+    if (!className) return false;
+    return strcmp(className, "_TtC10MapboxMaps27ForwardingDisplayLinkTarget") == 0 ||
+        strcmp(className, "MapboxMaps.ForwardingDisplayLinkTarget") == 0;
+}
+
+static inline bool GVMVietMapShouldAllowLocationLease(bool filterMapboxGPS, bool isPrimary, bool isMapbox, bool primaryObserved) {
+    if (isPrimary) return true;
+    if (filterMapboxGPS && isMapbox && primaryObserved) return false;
+    return true;
+}
+
+static inline bool GVMVietMapShouldSuppressMapboxGPS(bool filterMapboxGPS, bool headlessBackground, bool isMapbox, bool primaryObserved) {
+    return filterMapboxGPS && headlessBackground && isMapbox && primaryObserved;
 }
