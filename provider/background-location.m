@@ -266,6 +266,7 @@ static void Apply(GVMLocationSession *session,BOOL active) {
     originalIndicator(manager,@selector(setShowsBackgroundLocationIndicator:),active ? YES : session.requestedIndicator);
     Record([NSString stringWithFormat:@"location configuration active=%d running=%d app=%ld permission=%d distanceFilter=%.1f desiredAccuracy=%.1f background=%d paused=%d",active,session.running,(long)UIApplication.sharedApplication.applicationState,manager.authorizationStatus,manager.distanceFilter,manager.desiredAccuracy,manager.allowsBackgroundLocationUpdates,manager.pausesLocationUpdatesAutomatically]);
 }
+static void ObserveDelegate(id delegate);
 void GVMRefreshLocationSession(void) {
     if (!NSThread.isMainThread) return;
 #if !GVM_GOFA_SOURCE && !GVM_WAZE_SOURCE
